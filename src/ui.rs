@@ -59,11 +59,16 @@ fn typing(frame: &mut Frame, app: &App, now_ms: u64, rows: &[Rect]) {
         header.push(dim("  training "));
         header.extend(chips(app.focus()));
     }
-    frame.render_widget(Line::from(header), rows[0]);
+    let header = Line::from(header);
+    let header_width = header.width();
+    frame.render_widget(header, rows[0]);
     if session.is_started() {
         let m = session.metrics(now_ms);
         let live = format!("{:.0} wpm  {:.0}%", m.net_wpm, m.accuracy);
-        frame.render_widget(Line::from(dim(live)).right_aligned(), rows[0]);
+        // In a narrow pane the live numbers give way to what the drill trains.
+        if header_width + 2 + live.len() <= rows[0].width as usize {
+            frame.render_widget(Line::from(dim(live)).right_aligned(), rows[0]);
+        }
     }
 
     let lines = wrap(target, rows[1].width as usize);
