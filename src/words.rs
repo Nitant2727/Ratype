@@ -1,7 +1,24 @@
-use crate::stats::Stats;
+use crate::stats::{Stats, Weak};
 
 /// Chance that a word slot is filled from a focus item rather than the whole list.
 const FOCUS_SHARE: f64 = 0.6;
+/// A key or pair is a focus only if its score is at least this many times the median.
+const STANDOUT: f64 = 1.25;
+
+/// Up to 3 labels of `len` lowercase letters whose score stands out from the median of
+/// all eligible entries (`all` sorted by score descending). None with fewer than 4.
+fn standouts(all: Vec<Weak>, len: usize) -> Vec<String> {
+    if all.len() < 4 {
+        return Vec::new();
+    }
+    let median = all[all.len() / 2].score;
+    all.into_iter()
+        .filter(|w| w.score >= STANDOUT * median)
+        .map(|w| w.label)
+        .filter(|l| l.chars().count() == len && l.chars().all(|c| c.is_ascii_lowercase()))
+        .take(3)
+        .collect()
+}
 
 /// The embedded word list.
 pub fn list() -> Vec<&'static str> {
@@ -27,20 +44,10 @@ pub fn generate(stats: &Stats, count: usize, rng: &mut fastrand::Rng) -> Drill {
     let words = list();
 
     let mut focus: Vec<String> = Vec::new();
-    let keys = stats
-        .weak_keys(usize::MAX)
-        .into_iter()
-        .map(|w| w.label)
-        .filter(|l| l.chars().count() == 1 && l.chars().all(|c| c.is_ascii_lowercase()))
-        .take(3);
-    let pairs = stats
-        .weak_pairs(usize::MAX)
-        .into_iter()
-        .map(|w| w.label)
-        .filter(|l| l.chars().count() == 2 && l.chars().all(|c| c.is_ascii_lowercase()))
-        .take(3);
+    let keys = standouts(stats.weak_keys(usize::MAX), 1);
+    let pairs = standouts(stats.weak_pairs(usize::MAX), 2);
     let least = stats.least_seen_letter().map(|c| c.to_string());
-    for label in keys.chain(pairs).chain(least) {
+    for label in keys.into_iter().chain(pairs).chain(least) {
         if !focus.contains(&label) {
             focus.push(label);
         }
