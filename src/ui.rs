@@ -1,0 +1,225 @@
+use crate::app::{App, Moved, Outcome};
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::Frame;
+use std::ops::Range;
+
+/// The whole interface is this many rows; fullscreen shows the same block centred.
+pub const HEIGHT: u16 = 5;
+const WIDTH: u16 = 64;
+const TEXT_ROWS: usize = 3;
+
+const ACCENT: Color = Color::Cyan;
+const DIM: Color = Color::DarkGray;
+const WRONG: Color = Color::Red;
+const BETTER: Color = Color::Green;
+
+pub fn render(frame: &mut Frame, app: &App, now_ms: u64) {
+    let area = block(frame.area());
+    if area.height < HEIGHT {
+        return;
+    }
+    // With room to spare, a blank row sets the text apart from the header and the key hints.
+    let gap = (area.height - HEIGHT) / 2;
+    let rows: Vec<Rect> = [0, 1 + gap, 2 + gap, 3 + gap, 4 + 2 * gap]
+        .iter()
+        .map(|y| Rect::new(area.x, area.y + y, area.width, 1))
+        .collect();
+    match app.outcome() {
+        Some(outcome) => results(frame, app, outcome, &rows),
+        None => typing(frame, app, now_ms, &rows),
+    }
+}
+
+/// Inline (a viewport exactly HEIGHT tall) hugs the left edge like shell output; fullscreen centres.
+fn block(area: Rect) -> Rect {
+    let width = area.width.saturating_sub(4).clamp(1, WIDTH).min(area.width);
+    if area.height <= HEIGHT {
+        Rect::new(area.x + 2.min(area.width - width), area.y, width, area.height)
+    } else {
+        let height = if area.height >= HEIGHT + 2 { HEIGHT + 2 } else { HEIGHT };
+        Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        )
+    }
+}
+
+fn typing(frame: &mut Frame, app: &App, now_ms: u64, rows: &[Rect]) {
+    let session = app.session();
+    let (target, typed) = (session.target(), session.typed());
+
+    let mut header = vec![Span::styled("ratype", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))];
+    if let Some((name, line, _, total)) = app.file_progress() {
+        header.push(dim(format!("  {name}  line {line} of {total}")));
+    } else if !app.focus().is_empty() {
+        header.push(dim("  training "));
+        header.extend(chips(app.focus()));
+    }
+    frame.render_widget(Line::from(header), rows[0]);
+    if session.is_started() {
+        let m = session.metrics(now_ms);
+        let live = format!("{:.0} wpm  {:.0}%", m.net_wpm, m.accuracy);
+        frame.render_widget(Line::from(dim(live)).right_aligned(), rows[0]);
+    }
+
+    let lines = wrap(target, rows[1].width as usize);
+    let cursor = typed.len();
+    let cursor_line = lines.iter().position(|r| r.contains(&cursor)).unwrap_or(0);
+    let first = cursor_line
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(TEXT_ROWS));
+    for (row, range) in rows[1..=TEXT_ROWS].iter().zip(lines.iter().skip(first)) {
+        let spans: Vec<Span> = range
+            .clone()
+            .map(|i| {
+                let expected = if target[i] == '\n' { '↵' } else { target[i] };
+                match typed.get(i) {
+                    None => Span::styled(expected.to_string(), Style::new().fg(DIM)),
+                    Some(&t) if t == target[i] => Span::raw(expected.to_string()),
+                    // A wrong key on a space would be invisible, so show what was typed there.
+                    Some(&t) => Span::styled(
+                        if expected == ' ' { glyph(t) } else { expected }.to_string(),
+                        Style::new().fg(WRONG).add_modifier(Modifier::UNDERLINED),
+                    ),
+                }
+            })
+            .collect();
+        frame.render_widget(Line::from(spans), *row);
+        if range.contains(&cursor) {
+            frame.set_cursor_position(Position::new(row.x + (cursor - range.start) as u16, row.y));
+        }
+    }
+
+    frame.render_widget(Line::from(dim("tab next   ctrl+r restart   esc quit")), rows[4]);
+}
+
+fn results(frame: &mut Frame, app: &App, outcome: &Outcome, rows: &[Rect]) {
+    let m = outcome.metrics;
+    let mut top = vec![
+        Span::styled(format!("{:.0} wpm", m.net_wpm), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::raw(format!("   {:.0}% accuracy", m.accuracy)),
+        dim(format!("   raw {:.0}   {:.1}s", m.raw_wpm, m.elapsed_ms as f64 / 1000.0)),
+    ];
+    if let Some(avg) = outcome.avg_wpm {
+        let diff = m.net_wpm - avg;
+        let (arrow, color) = if diff >= 0.0 { ('▲', BETTER) } else { ('▼', WRONG) };
+        top.push(Span::styled(format!("   {arrow} {:.0} vs average", diff.abs()), Style::new().fg(color)));
+    }
+    frame.render_widget(Line::from(top), rows[0]);
+
+    let width = rows[1].width;
+    frame.render_widget(weak_row("weakest keys   ", &outcome.keys, "appear after a few more keys", width), rows[1]);
+    frame.render_widget(weak_row("weakest pairs  ", &outcome.pairs, "unlock after a few more tests", width), rows[2]);
+
+    let next = if let Some(err) = &outcome.save_error {
+        Line::from(Span::styled(format!("not saved: {err}"), Style::new().fg(WRONG)))
+    } else if let Some((name, _, line, total)) = app.file_progress() {
+        Line::from(vec![dim("next           "), Span::raw(format!("{name} line {line} of {total}"))])
+    } else if app.upcoming_focus().is_empty() {
+        Line::from(vec![dim("next drill     "), dim("random words")])
+    } else {
+        let mut spans = vec![dim("next drill     ")];
+        spans.extend(chips(app.upcoming_focus()));
+        Line::from(spans)
+    };
+    frame.render_widget(next, rows[3]);
+
+    frame.render_widget(Line::from(dim("tab next   r retry   esc quit")), rows[4]);
+}
+
+/// One results row: as many weak keys or pairs as fit whole in `width`, weakest first.
+fn weak_row<'a>(label: &'a str, items: &[Moved], empty: &'a str, width: u16) -> Line<'a> {
+    let mut spans = vec![dim(label)];
+    if items.is_empty() {
+        spans.push(dim(empty));
+    }
+    let mut used = label.chars().count();
+    for item in items {
+        let mut entry = vec![
+            Span::raw(if used > label.chars().count() { "   " } else { "" }),
+            Span::styled(show(&item.weak.label), Style::new().fg(ACCENT)),
+            Span::raw(format!(" {:.0}ms", item.weak.mean_ms)),
+        ];
+        // The ranking counts misses as well as speed, so show them when they matter.
+        if item.weak.error_rate >= 0.05 {
+            entry.push(Span::styled(
+                format!(" {:.0}% missed", item.weak.error_rate * 100.0),
+                Style::new().fg(WRONG),
+            ));
+        }
+        // Lower is faster, so a drop is the good direction.
+        match item.before_ms.map(|before| item.weak.mean_ms - before) {
+            Some(d) if d <= -0.5 => entry.push(Span::styled(format!(" ▼{:.0}", -d), Style::new().fg(BETTER))),
+            Some(d) if d >= 0.5 => entry.push(Span::styled(format!(" ▲{d:.0}"), Style::new().fg(WRONG))),
+            _ => {}
+        }
+        let len: usize = entry.iter().map(|s| s.content.chars().count()).sum();
+        if used + len > width as usize {
+            break;
+        }
+        used += len;
+        spans.extend(entry);
+    }
+    Line::from(spans)
+}
+
+fn chips(labels: &[String]) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (i, label) in labels.iter().enumerate() {
+        if i > 0 {
+            spans.push(dim(" · "));
+        }
+        spans.push(Span::styled(show(label), Style::new().fg(ACCENT)));
+    }
+    spans
+}
+
+fn dim<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Span<'a> {
+    Span::styled(text, Style::new().fg(DIM))
+}
+
+fn show(label: &str) -> String {
+    label.chars().map(glyph).collect()
+}
+
+fn glyph(ch: char) -> char {
+    match ch {
+        ' ' => '␣',
+        '\n' => '↵',
+        other => other,
+    }
+}
+
+/// Breaks the text into display lines of at most `width` characters, at spaces where it can
+/// and always after a newline. Returned ranges are character indexes and cover the whole text.
+pub fn wrap(target: &[char], width: usize) -> Vec<Range<usize>> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let (mut start, mut last_space, mut i) = (0, None, 0);
+    while i < target.len() {
+        if i - start == width {
+            let end = last_space.map_or(i, |s| s + 1);
+            lines.push(start..end);
+            start = end;
+            last_space = None;
+            continue;
+        }
+        if target[i] == ' ' {
+            last_space = Some(i);
+        }
+        i += 1;
+        if target[i - 1] == '\n' {
+            lines.push(start..i);
+            start = i;
+            last_space = None;
+        }
+    }
+    if start < target.len() {
+        lines.push(start..target.len());
+    }
+    lines
+}

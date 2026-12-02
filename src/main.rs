@@ -1,1 +1,230 @@
-fn main() {}
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::cursor::SetCursorStyle;
+use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::{DefaultTerminal, Terminal, TerminalOptions, Viewport};
+use ratype::app::{App, Material};
+use ratype::stats::{self, Stats, TestRecord, Weak};
+use ratype::{source, ui};
+use std::io::{self, stdout, IsTerminal, Read};
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+const USAGE: &str = "\
+ratype - a typing trainer that learns your weak keys
+
+usage:
+  ratype [-i] [FILE | -]
+  ratype stats
+
+  FILE          practise on your own text or code
+  -             practise on text piped in on stdin
+  -i, --inline  run in five rows under the prompt, not fullscreen
+  stats         print your speed, weakest keys and weakest pairs
+  -h, --help    show this help
+
+keys: tab next text, ctrl+r restart, esc quit";
+
+/// Longest line of own material before it is split; a passage is several such lines.
+const MAX_LINE: usize = 60;
+
+enum Command {
+    Train { inline: bool, input: Option<String> },
+    Stats,
+    Help,
+}
+
+fn main() -> ExitCode {
+    let command = match parse(std::env::args().skip(1)) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("ratype: {message}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = match command {
+        Command::Help => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Command::Stats => history().map(|(history, path)| print!("{}", report(&history, &path))),
+        Command::Train { inline, input } => train(inline, input),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("ratype: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let (mut inline, mut input, mut stats) = (false, None, false);
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "-i" | "--inline" => inline = true,
+            "stats" if input.is_none() && !stats => stats = true,
+            flag if flag.starts_with('-') && flag != "-" => return Err(format!("unknown option {flag}")),
+            _ if stats => return Err("stats takes no other arguments".into()),
+            _ if input.is_some() => return Err("only one file can be given".into()),
+            _ => input = Some(arg),
+        }
+    }
+    Ok(if stats { Command::Stats } else { Command::Train { inline, input } })
+}
+
+fn history() -> Result<(Vec<TestRecord>, String), String> {
+    let Some(path) = stats::history_path() else {
+        return Ok((Vec::new(), "nowhere: this system has no data directory".into()));
+    };
+    let history = stats::load_history(&path)
+        .map_err(|e| format!("cannot read history {}: {e}", path.display()))?;
+    Ok((history, path.display().to_string()))
+}
+
+fn material(input: Option<String>) -> Result<Material, String> {
+    let Some(input) = input else {
+        return Ok(Material::Words);
+    };
+    let (name, bytes) = if input == "-" {
+        let mut bytes = Vec::new();
+        io::stdin().read_to_end(&mut bytes).map_err(|e| format!("cannot read stdin: {e}"))?;
+        ("stdin".to_string(), bytes)
+    } else {
+        let bytes = std::fs::read(&input).map_err(|e| format!("cannot read {input}: {e}"))?;
+        let name = Path::new(&input).file_name().map_or(input.clone(), |n| n.to_string_lossy().into_owned());
+        (name, bytes)
+    };
+    let text = String::from_utf8(bytes).map_err(|_| format!("{name}: not UTF-8 text"))?;
+    let lines = source::clean(&text, MAX_LINE);
+    if lines.is_empty() {
+        return Err(format!("{name}: no typeable text"));
+    }
+    Ok(Material::File { name, lines, next: 0 })
+}
+
+fn train(inline: bool, input: Option<String>) -> Result<(), String> {
+    let material = material(input)?;
+    if !stdout().is_terminal() {
+        return Err("needs an interactive terminal (output is redirected)".into());
+    }
+    let (history, _) = history()?;
+    let mut app = App::new(material, &history, stats::history_path(), fastrand::Rng::new());
+
+    let mut terminal = init(inline).map_err(|e| {
+        restore(inline);
+        format!("needs an interactive terminal: {e}")
+    })?;
+    let result = run(&mut terminal, &mut app);
+    if inline {
+        // Leave the last frame in the scrollback and continue on the line below it.
+        let bottom = terminal.get_frame().area().bottom().saturating_sub(1);
+        let _ = terminal.set_cursor_position((0, bottom));
+    }
+    restore(inline);
+    if inline {
+        println!();
+    }
+    result.map_err(|e| e.to_string())
+}
+
+fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    let clock = Instant::now();
+    let now = || clock.elapsed().as_millis() as u64;
+    while !app.should_quit() {
+        terminal.draw(|frame| ui::render(frame, app, now()))?;
+        // Wait for a key, then take everything already queued so each gets its own timestamp
+        // before the next redraw.
+        let mut wait = Duration::from_millis(100);
+        while event::poll(wait)? {
+            if let Event::Key(key) = event::read()? {
+                app.on_key(key, now());
+            }
+            wait = Duration::ZERO;
+        }
+    }
+    Ok(())
+}
+
+/// ratatui's own init/restore always leave the alternate screen, which homes the cursor when
+/// the alternate screen was never entered. Inline mode must not do that, so both are done here.
+fn init(inline: bool) -> io::Result<DefaultTerminal> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore(inline);
+        hook(info);
+    }));
+    enable_raw_mode()?;
+    if !inline {
+        execute!(stdout(), EnterAlternateScreen)?;
+    }
+    execute!(stdout(), SetCursorStyle::SteadyBar)?;
+    let viewport = if inline { Viewport::Inline(ui::HEIGHT) } else { Viewport::Fullscreen };
+    Terminal::with_options(CrosstermBackend::new(stdout()), TerminalOptions { viewport })
+}
+
+fn restore(inline: bool) {
+    let _ = disable_raw_mode();
+    let _ = execute!(stdout(), SetCursorStyle::DefaultUserShape, ratatui::crossterm::cursor::Show);
+    if !inline {
+        let _ = execute!(stdout(), LeaveAlternateScreen);
+    }
+}
+
+fn report(history: &[TestRecord], path: &str) -> String {
+    if history.is_empty() {
+        return format!("No finished tests yet. Run `ratype` and finish one.\nHistory is kept in {path}\n");
+    }
+    let stats = Stats::from_history(history);
+    let mean = |xs: &[f64]| xs.iter().sum::<f64>() / xs.len() as f64;
+    let wpm: Vec<f64> = history.iter().map(|r| r.net_wpm).collect();
+    let acc: Vec<f64> = history.iter().map(|r| r.accuracy).collect();
+    let recent = wpm.len().saturating_sub(10);
+    let list = |items: Vec<Weak>, empty: &str| {
+        if items.is_empty() {
+            return format!("  {empty}\n");
+        }
+        items
+            .iter()
+            .map(|w| {
+                let label: String = w.label.chars().map(|c| match c { ' ' => '␣', '\n' => '↵', c => c }).collect();
+                format!("  {label:<3} {:>4.0} ms   {:>3.0}% missed   {} tries\n", w.mean_ms, w.error_rate * 100.0, w.attempts)
+            })
+            .collect()
+    };
+    let stable = |pairs: bool| match stats::stability(history, 5, pairs) {
+        Some(share) => {
+            // Two random picks of 5 out of n share 5/n of their entries on average.
+            let n = if pairs { stats.weak_pairs(usize::MAX).len() } else { stats.weak_keys(usize::MAX).len() };
+            format!("{:.0}% (chance {:.0}%)", share * 100.0, 500.0 / n as f64)
+        }
+        None if history.len() < 10 => format!("after {} more tests", 10 - history.len()),
+        None => "not enough data yet".into(),
+    };
+
+    let mut out = format!("{} tests   history: {path}\n\n", history.len());
+    out += &format!(
+        "speed     {:.0} wpm over the last {}   best {:.0}   all-time {:.0}\n",
+        mean(&wpm[recent..]),
+        wpm.len() - recent,
+        wpm.iter().cloned().fold(0.0, f64::max),
+        mean(&wpm)
+    );
+    out += &format!("accuracy  {:.0}% over the last {}\n\n", mean(&acc[recent..]), acc.len() - recent);
+    out += "weakest keys\n";
+    out += &list(stats.weak_keys(8), "none yet: a key needs 8 tries first");
+    out += "\nweakest pairs\n";
+    out += &list(stats.weak_pairs(8), "none yet: a pair needs 8 tries first");
+    out += &format!(
+        "\nrepeatability   keys {}   pairs {}\n  Share of your 5 weakest that are the same in two halves of your history.\n  Well above chance means the list is real; near chance means it is noise.\n",
+        stable(false),
+        stable(true)
+    );
+    out
+}
