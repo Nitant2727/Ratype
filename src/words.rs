@@ -6,14 +6,16 @@ const FOCUS_SHARE: f64 = 0.6;
 const STANDOUT: f64 = 1.25;
 
 /// Up to 3 labels of `len` lowercase letters whose score stands out from the median of
-/// all eligible entries (`all` sorted by score descending). None with fewer than 4.
-fn standouts(all: Vec<Weak>, len: usize) -> Vec<String> {
+/// all eligible entries (`all` sorted by score descending) and pass `keep`. None with
+/// fewer than 4.
+fn standouts(all: Vec<Weak>, len: usize, keep: impl Fn(&Weak) -> bool) -> Vec<String> {
     if all.len() < 4 {
         return Vec::new();
     }
     let median = all[all.len() / 2].score;
     all.into_iter()
         .filter(|w| w.score >= STANDOUT * median)
+        .filter(|w| keep(w))
         .map(|w| w.label)
         .filter(|l| l.chars().count() == len && l.chars().all(|c| c.is_ascii_lowercase()))
         .take(3)
@@ -44,8 +46,12 @@ pub fn generate(stats: &Stats, count: usize, rng: &mut fastrand::Rng) -> Drill {
     let words = list();
 
     let mut focus: Vec<String> = Vec::new();
-    let keys = standouts(stats.weak_keys(usize::MAX), 1);
-    let pairs = standouts(stats.weak_pairs(usize::MAX), 2);
+    let keys = standouts(stats.weak_keys(usize::MAX), 1, |_| true);
+    // A pair counts only if it is slower than its second key alone already explains.
+    let pairs = standouts(stats.weak_pairs(usize::MAX), 2, |pair| {
+        let key = pair.label.chars().nth(1).and_then(|c| stats.get(&c.to_string()));
+        key.is_none_or(|key| pair.score >= STANDOUT * key.score)
+    });
     let least = stats.least_seen_letter().map(|c| c.to_string());
     for label in keys.into_iter().chain(pairs).chain(least) {
         if !focus.contains(&label) {
