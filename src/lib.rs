@@ -1,5 +1,6 @@
 pub mod app;
 pub mod code;
+pub mod keys;
 pub mod sample;
 pub mod session;
 pub mod source;
