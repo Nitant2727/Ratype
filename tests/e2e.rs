@@ -8,9 +8,11 @@ use ratatui::layout::Position;
 use ratatui::style::Color;
 use ratatui::Terminal;
 use ratype::app::{App, Material};
+use ratype::keys::{self, Chord, Key, KeysApp, Notation};
 use ratype::sample::KeySample;
 use ratype::source::clean;
-use ratype::stats::{append_record, load_history, TestRecord};
+use ratype::stats::{append_record, load_history, Stats, TestRecord};
+use ratype::{code, words};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -588,4 +590,323 @@ fn drills_are_compared_with_controls() {
 
     let out = stats("one-block", worked[..40].to_vec());
     assert!(has(&out, "  not enough pairs to say:"), "{out}");
+}
+
+/// Every letter a-z at 100 ms except the given overrides, plus any extra keys.
+fn letters_with(slow: &[(char, u32)]) -> Vec<(char, u32)> {
+    let mut keys: Vec<(char, u32)> = ('a'..='z')
+        .map(|k| (k, slow.iter().find(|s| s.0 == k).map_or(100, |s| s.1)))
+        .collect();
+    keys.extend(slow.iter().filter(|s| !s.0.is_ascii_lowercase()));
+    keys
+}
+
+#[test]
+fn drills_go_where_the_speed_is() {
+    let tmp = TempDir::new("gains");
+    let path = tmp.path().join("history.jsonl");
+    let keys = letters_with(&[('q', 400), ('e', 130)]);
+    let history: Vec<TestRecord> =
+        ["bench", "words", "words"].iter().map(|s| training_record(s, &keys, 10, Vec::new())).collect();
+    let stats = Stats::from_history(&history);
+
+    // The weakness ranking puts the slow rare key first.
+    let weak: Vec<String> = stats.weak_keys(2).into_iter().map(|w| w.label).collect();
+    assert_eq!(weak, ["q", "e"]);
+
+    // What fixing each would buy puts the common key first.
+    let gains = words::gains(&stats);
+    let wpm = |label: &str| gains.iter().find(|g| g.label == label).map(|g| g.wpm);
+    let (e, q) = (wpm("e").expect("gain of e"), wpm("q").expect("gain of q"));
+    assert!(e > q && q > 0.0, "gains {gains:?}");
+
+    // A drill is worth the sum of the gains of what it trains.
+    let mut app = App::new(Material::Words, &history, Some(path.clone()), fastrand::Rng::with_seed(1));
+    assert!(!app.is_bench());
+    let target = app.session().target().to_vec();
+    type_text(&mut app, &target, 0, 100);
+    assert!(app.outcome().is_some());
+    assert!(app.upcoming_is_bench());
+    assert_eq!(app.upcoming_worth_wpm(), 0.0);
+    for seed in 0..10 {
+        let drill = words::generate(&stats, &[], 30, &mut fastrand::Rng::with_seed(seed));
+        let sum: f64 = drill.focus.iter().filter_map(|f| wpm(f)).sum();
+        assert!(drill.worth_wpm > 0.0, "seed {seed}: {drill:?}");
+        assert!((drill.worth_wpm - sum).abs() < 1e-9, "seed {seed}: {drill:?} sum {sum}");
+    }
+
+    // Nothing stands out: nothing is worth anything.
+    let even: Vec<TestRecord> =
+        ["bench", "words"].iter().map(|s| training_record(s, &letters_with(&[]), 10, Vec::new())).collect();
+    let even = Stats::from_history(&even);
+    assert!(words::gains(&even).is_empty());
+    assert_eq!(words::generate(&even, &[], 30, &mut fastrand::Rng::with_seed(1)).worth_wpm, 0.0);
+
+    // `ratype stats` lists what is worth fixing first, common key first.
+    let data = tmp.path().join("data");
+    for r in &history {
+        append_record(&data.join("history.jsonl"), r).unwrap();
+    }
+    let (code, out, err) = run(&["stats"], &data);
+    assert_eq!(code, 0, "{err}");
+    let section: Vec<&str> =
+        out.lines().skip_while(|l| *l != "worth fixing first").take_while(|l| !l.is_empty()).collect();
+    assert!(!section.is_empty(), "{out}");
+    let at = |label: &str| section.iter().position(|l| l.starts_with(&format!("  {label} ")));
+    let (e_at, q_at) = (at("e").expect(&out), at("q").expect(&out));
+    assert!(e_at < q_at, "{out}");
+
+    // The results screen says what the next drill is worth.
+    let path = tmp.path().join("next.jsonl");
+    let history: Vec<TestRecord> =
+        ["bench", "words"].iter().map(|s| training_record(s, &keys, 10, Vec::new())).collect();
+    let mut app = App::new(Material::Words, &history, Some(path), fastrand::Rng::with_seed(1));
+    assert!(!app.is_bench());
+    // Typed at the user's measured pace (q and e still slow), so the drill does not erase the weakness.
+    let mut ms = 0;
+    for &c in app.session().target().to_vec().iter() {
+        ms += keys.iter().find(|k| k.0 == c).map_or(100, |k| k.1 as u64);
+        press(&mut app, KeyCode::Char(c), ms);
+    }
+    assert!(app.outcome().is_some());
+    assert!(!app.upcoming_is_bench());
+    let screen = rows(&draw(&app, 80, 24, ms).0);
+    let next = screen.iter().find(|r| r.contains("next drill")).expect("next drill row");
+    let plus = next.find('+').expect(next);
+    assert!(next[plus + 1..].starts_with(|c: char| c.is_ascii_digit()), "{next}");
+    assert!(next[plus..].contains(" wpm"), "{next}");
+}
+
+#[test]
+fn drills_come_from_your_own_code() {
+    assert_eq!(
+        code::tokens("fn main() {\n    let total: u32 = items.iter().map(|x| x.len() as u32).sum();\n}\n"),
+        ["fn", "main()", "let", "total:", "u32", "items.iter().map(|x|", "x.len()", "as", "u32).sum();"]
+    );
+    assert_eq!(code::tokens("key = 0123456789abcdef0123\nshort_name ok\n"), ["key", "short_name", "ok"]);
+
+    let tmp = TempDir::new("code");
+    let folder = tmp.path().join("proj");
+    fs::create_dir_all(folder.join("target")).unwrap();
+    fs::write(folder.join("a.rs"), "foo(bar) foo(bar) baz_qux").unwrap();
+    fs::write(folder.join(".env"), "SECRET=abc123 foo(bar)").unwrap();
+    fs::write(folder.join("target").join("x.rs"), "zzz(yyy)").unwrap();
+    let mined = code::mine(&folder).unwrap();
+    assert_eq!(mined.first().map(String::as_str), Some("foo(bar)"), "{mined:?}");
+    assert!(mined.contains(&"baz_qux".to_string()), "{mined:?}");
+    assert!(!mined.iter().any(|t| t == "SECRET=abc123" || t == "zzz(yyy)"), "{mined:?}");
+    assert_eq!(code::mine(&folder.join("a.rs")).unwrap(), ["foo(bar)", "baz_qux"]);
+    assert!(code::mine(&tmp.path().join("missing")).is_err());
+    let empty = tmp.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    assert!(code::mine(&empty).unwrap().is_empty());
+
+    // A code drill trains the slow symbols found in the code.
+    let path = tmp.path().join("history.jsonl");
+    let keys = letters_with(&[('{', 400), ('_', 350)]);
+    let history: Vec<TestRecord> =
+        ["code", "code"].iter().map(|s| training_record(s, &keys, 10, Vec::new())).collect();
+    let mut tokens = mined.clone();
+    tokens.extend(["if{", "{x}", "main()", "a_b", "plain", "value"].map(String::from));
+    let material = Material::Code { name: "proj".into(), tokens: tokens.clone() };
+    let mut app = App::new(material, &history, Some(path.clone()), fastrand::Rng::with_seed(1));
+    assert_eq!(app.code_name(), Some("proj"));
+    assert!(!app.is_bench());
+    assert!(app.focus().contains(&"{".to_string()) && app.focus().contains(&"_".to_string()), "focus {:?}", app.focus());
+    assert!(app.control().is_empty(), "control {:?}", app.control());
+    let target = app.session().target().to_vec();
+    let text: String = target.iter().collect();
+    assert!(target.len() >= 160, "{text}");
+    assert!(text.split(' ').all(|t| tokens.iter().any(|k| k == t)), "{text}");
+    let screen = rows(&draw(&app, 80, 24, 0).0);
+    let header = screen.iter().find(|r| r.contains("ratype")).expect("header row");
+    assert!(header.contains("proj") && header.contains("training"), "{screen:?}");
+
+    let ms = type_text(&mut app, &target, 0, 100);
+    assert!(app.outcome().is_some());
+    let saved = load_history(&path).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].source, "code");
+    assert!(saved[0].arms.is_empty(), "arms {:?}", saved[0].arms);
+    let screen = rows(&draw(&app, 80, 24, ms).0).join("\n");
+    assert!(screen.contains("next drill"), "{screen}");
+
+    // The binary's command line.
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let (code, _, err) = run(&["--from", tmp.path().join("missing").to_str().unwrap()], &data);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.starts_with("ratype: cannot read "), "{err}");
+
+    let (code, _, err) = run(&["--from", empty.to_str().unwrap()], &data);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.trim_end().ends_with("no code found to build drills from"), "{err}");
+
+    let (code, _, err) = run(&["--from"], &data);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.starts_with("ratype: --from needs a folder or file"), "{err}");
+
+    let (code, _, err) = run(&["file.txt", "--from", "x"], &data);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.starts_with("ratype: give a file or --from, not both"), "{err}");
+
+    let (code, _, err) = run(&["--from", folder.to_str().unwrap()], &data);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(err.trim_end(), "ratype: needs an interactive terminal (output is redirected)");
+}
+
+fn chord(ctrl: bool, alt: bool, c: char) -> Chord {
+    Chord { ctrl, alt, key: Key::Char(c) }
+}
+
+fn key(c: char, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), modifiers)
+}
+
+/// The key presses that answer one of the test decks' cards.
+fn answer(keys: &str) -> Vec<KeyEvent> {
+    match keys {
+        "dd" => vec![key('d', KeyModifiers::NONE), key('d', KeyModifiers::NONE)],
+        "<C-w>s" => vec![key('w', KeyModifiers::CONTROL), key('s', KeyModifiers::NONE)],
+        "M-f" => vec![key('f', KeyModifiers::ALT)],
+        "C-x C-s" => vec![key('x', KeyModifiers::CONTROL), key('s', KeyModifiers::CONTROL)],
+        other => panic!("no answer for {other}"),
+    }
+}
+
+fn keys_screen(app: &KeysApp) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|f| ratype::ui::render_keys(f, app)).unwrap();
+    rows(terminal.backend().buffer()).join("\n")
+}
+
+#[test]
+fn key_bindings_are_drilled() {
+    let (vim, emacs) = (keys::builtin("vim").unwrap(), keys::builtin("emacs").unwrap());
+    assert!(keys::builtin("nano").is_none());
+    let vim_cards = keys::cards(vim.0, vim.1).unwrap();
+    let emacs_cards = keys::cards(emacs.0, emacs.1).unwrap();
+    assert_eq!((vim_cards.len(), emacs_cards.len()), (90, 83));
+    assert_eq!(vim_cards.iter().find(|c| c.keys == "ci(").unwrap().answers.len(), 3);
+    assert_eq!(emacs_cards.iter().find(|c| c.keys == "C-/").unwrap().answers.len(), 3);
+
+    assert_eq!(keys::parse(Notation::Vim, "<C-w>s").unwrap(), [chord(true, false, 'w'), chord(false, false, 's')]);
+    assert_eq!(keys::parse(Notation::Emacs, "C-x C-s").unwrap(), [chord(true, false, 'x'), chord(true, false, 's')]);
+    assert_eq!(keys::parse(Notation::Emacs, "M-<").unwrap(), [chord(false, true, '<')]);
+    assert!(keys::parse(Notation::Vim, "d w").is_err());
+
+    let tmp = TempDir::new("keys");
+    let path = tmp.path().join("keys.jsonl");
+    let deck = keys::cards(Notation::Vim, "dd :: delete the line\n<C-w>s :: split the window").unwrap();
+    let mut app = KeysApp::new("vim", deck.clone(), &[], Some(path.clone()), fastrand::Rng::with_seed(1));
+    app.tick(0);
+    assert!(app.is_new());
+    let screen = keys_screen(&app);
+    assert!(screen.contains(&app.card().what) && screen.contains("new:"), "{screen}");
+
+    // One round: a partial sequence, a wrong key, a timeout and a key release along the way.
+    let (mut now, mut missed) = (0u64, Vec::<String>::new());
+    let (mut split, mut wrong, mut timeout, mut released) = (false, false, false, false);
+    for p in 0..15 {
+        assert_eq!(app.position(), (p + 1, 15));
+        let keys = app.card().keys.clone();
+        let presses = answer(&keys);
+        if keys == "<C-w>s" && !split {
+            split = true;
+            app.on_key(presses[0], now + 250);
+            assert_eq!(app.typed().len(), 1);
+            assert!(!app.revealed());
+        } else if keys == "dd" && p >= 2 && !wrong {
+            wrong = true;
+            app.on_key(key('x', KeyModifiers::NONE), now + 200);
+            assert!(app.revealed());
+            assert!(app.typed().is_empty());
+            let screen = keys_screen(&app);
+            assert!(screen.contains("press it to go on"), "{screen}");
+            // Esc and Ctrl+C are bindings here, not a way out.
+            app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now + 300);
+            app.on_key(key('c', KeyModifiers::CONTROL), now + 350);
+            assert!(!app.should_quit());
+            assert!(app.revealed());
+            missed.push(keys.clone());
+        } else if keys == "<C-w>s" && p >= 6 && !timeout {
+            timeout = true;
+            app.tick(now + 8000);
+            assert!(app.revealed());
+            now += 8000;
+            missed.push(keys.clone());
+        } else if keys == "dd" && p >= 9 && !released {
+            released = true;
+            app.on_key(presses[0], now + 250);
+            app.on_key(KeyEvent::new_with_kind(KeyCode::Char('d'), KeyModifiers::NONE, KeyEventKind::Release), now + 300);
+            assert_eq!(app.typed().len(), 1);
+            assert!(!app.revealed());
+            assert_eq!(app.position(), (p + 1, 15));
+        }
+        for &press in &presses[app.typed().len()..] {
+            app.on_key(press, now + 500);
+        }
+        now += 500;
+        if p < 14 {
+            assert_eq!(app.position(), (p + 2, 15), "prompt {p} ({keys}) did not advance");
+        }
+    }
+    assert!(split && wrong && timeout && released);
+
+    let summary = app.summary().expect("round finished").clone();
+    assert_eq!((summary.total, summary.correct), (15, 13));
+    assert_eq!(summary.missed, missed);
+    let screen = keys_screen(&app);
+    assert!(screen.contains("13 of 15 right"), "{screen}");
+    let rounds = keys::load(&path).unwrap();
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].set, "vim");
+    assert_eq!(rounds[0].attempts.len(), 15);
+    let learned = app.learned();
+
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now + 1000);
+    assert!(app.summary().is_none());
+    assert_eq!(app.position(), (1, 15));
+    assert!(!app.is_new());
+    assert!(!app.should_quit());
+    app.on_key(key('q', KeyModifiers::CONTROL), now + 1500);
+    assert!(app.should_quit());
+
+    // Progress comes back from the saved rounds, and only for the same editor.
+    let again = KeysApp::new("vim", deck, &rounds, Some(tmp.path().join("again.jsonl")), fastrand::Rng::with_seed(2));
+    assert_eq!(again.learned(), learned);
+    let emacs_deck = keys::cards(Notation::Emacs, "C-x C-s :: save the file\nM-f :: forward one word").unwrap();
+    let mut app = KeysApp::new("emacs", emacs_deck, &rounds, Some(tmp.path().join("emacs.jsonl")), fastrand::Rng::with_seed(1));
+    assert_eq!(app.learned().0, 0);
+    app.tick(0);
+    for p in 0..2 {
+        let keys = app.card().keys.clone();
+        for press in answer(&keys) {
+            app.on_key(press, 500 * (p as u64 + 1));
+        }
+        assert_eq!(app.position(), (p + 2, 15), "{keys} did not advance");
+    }
+
+    // The binary's command line.
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let (code, _, err) = run(&["keys"], &data);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.starts_with("ratype: keys needs an editor"), "{err}");
+
+    let (code, _, err) = run(&["keys", "nano"], &data);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.starts_with("ratype: unknown editor nano"), "{err}");
+
+    let (code, _, err) = run(&["keys", "vim", "extra.txt"], &data);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.starts_with("ratype: keys takes only the editor name"), "{err}");
+
+    let (code, _, err) = run(&["keys", "vim"], &data);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(err.trim_end(), "ratype: needs an interactive terminal (output is redirected)");
+
+    let (code, out, err) = run(&["--help"], &data);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("keys vim|emacs"), "{out}");
 }
