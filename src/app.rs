@@ -210,6 +210,7 @@ impl App {
                     focus: Vec::new(),
                     control: Vec::new(),
                     arms: stats::current_arms(&self.history),
+                    worth_wpm: 0.0,
                 },
             };
             self.text = drill.text;
