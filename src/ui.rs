@@ -83,6 +83,13 @@ pub fn render_keys(frame: &mut Frame, app: &KeysApp) {
             spans.push(Span::styled(format!("   {pressed}"), Style::new().fg(ACCENT)));
         }
         Line::from(spans)
+    } else if app.is_new() {
+        // A binding met for the first time is shown, not guessed.
+        Line::from(vec![
+            dim("new: "),
+            Span::raw(app.card().keys.clone()),
+            Span::styled(format!("   {pressed}"), Style::new().fg(ACCENT)),
+        ])
     } else {
         Line::from(Span::styled(pressed, Style::new().fg(ACCENT)))
     };
