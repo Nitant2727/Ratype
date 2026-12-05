@@ -66,7 +66,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(())
         }
-        Command::Stats => history().map(|(history, path)| print!("{}", report(&history, &path))),
+        Command::Stats => history().map(|(history, path)| print!("{}{}", report(&history, &path), key_report())),
         Command::Train { inline, input } => train(inline, input),
         Command::Keys { inline, set } => drill_keys(inline, &set),
     };
@@ -271,6 +271,25 @@ fn restore(inline: bool) {
     }
 }
 
+/// How many bindings of each editor are learned, for the editors that have been drilled.
+fn key_report() -> String {
+    let rounds = match keys::history_path().map(|path| keys::load(&path)) {
+        Some(Ok(rounds)) => rounds,
+        Some(Err(e)) => return format!("key drills\n  cannot read the key-drill history: {e}\n"),
+        None => return String::new(),
+    };
+    let mut out = String::new();
+    for set in ["vim", "emacs"] {
+        let played = rounds.iter().filter(|r| r.set == set).count();
+        let cards = keys::builtin(set).and_then(|(notation, text)| keys::cards(notation, text).ok());
+        if let (true, Some(cards)) = (played > 0, cards) {
+            let deck = keys::Deck::new(cards, set, &rounds);
+            out += &format!("  {set:<6} learned {} of {} bindings over {played} rounds\n", deck.learned(), deck.cards().len());
+        }
+    }
+    if out.is_empty() { out } else { format!("\nkey drills\n{out}") }
+}
+
 /// Compares keys that were drilled with keys that were randomly held back for the same block.
 fn verdict(history: &[TestRecord]) -> String {
     let Some(proof) = stats::proof(history) else {
@@ -329,6 +348,7 @@ fn report(history: &[TestRecord], path: &str) -> String {
             let n = if pairs { stats.weak_pairs(usize::MAX).len() } else { stats.weak_keys(usize::MAX).len() };
             format!("{:.0}% (chance {:.0}%)", share * 100.0, 500.0 / n as f64)
         }
+        None if history.len() == 9 => "after 1 more test".into(),
         None if history.len() < 10 => format!("after {} more tests", 10 - history.len()),
         None => "not enough data yet".into(),
     };
