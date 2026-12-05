@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const WORD_COUNT: usize = 30;
 const PASSAGE_CHARS: usize = 200;
+const CODE_CHARS: usize = 160;
 const SHOWN: usize = 4;
 /// A benchmark is compared with the average of this many benchmarks before it.
 const BENCH_COMPARED: usize = 5;
@@ -16,6 +17,8 @@ const BENCH_COMPARED: usize = 5;
 pub enum Material {
     Words,
     File { name: String, lines: Vec<String>, next: usize },
+    /// Short tokens mined from the user's own code, drilled around weak keys and symbols.
+    Code { name: String, tokens: Vec<String> },
 }
 
 /// A word test: a drill built around weak keys, or a plain benchmark that measures speed.
@@ -130,12 +133,28 @@ impl App {
         }
     }
 
+    /// Typing speed the next drill's focus would buy if it were as fast as your typical key.
+    pub fn upcoming_worth_wpm(&self) -> f64 {
+        match &self.upcoming {
+            Some(WordTest::Drill(drill)) => drill.worth_wpm,
+            _ => 0.0,
+        }
+    }
+
     /// For file material: name, first line of the current passage, first line of the next
     /// passage (both 1-based) and the line count.
     pub fn file_progress(&self) -> Option<(&str, usize, usize, usize)> {
         match &self.material {
             Material::File { name, lines, next } => Some((name, self.passage_start + 1, next + 1, lines.len())),
-            Material::Words => None,
+            _ => None,
+        }
+    }
+
+    /// The folder or file the code drills are built from.
+    pub fn code_name(&self) -> Option<&str> {
+        match &self.material {
+            Material::Code { name, .. } => Some(name),
+            _ => None,
         }
     }
 
@@ -181,8 +200,11 @@ impl App {
     }
 
     /// The first word test and every fourth one is a benchmark; the rest are drills.
+    /// Code material is always a drill.
     fn word_test(&mut self) -> WordTest {
-        if stats::bench_due(&self.history) {
+        if let Material::Code { tokens, .. } = &self.material {
+            WordTest::Drill(words::generate_code(&self.stats, tokens, CODE_CHARS, &mut self.rng))
+        } else if stats::bench_due(&self.history) {
             WordTest::Bench(words::benchmark(WORD_COUNT, &mut self.rng))
         } else {
             let arms = stats::current_arms(&self.history);
@@ -243,10 +265,11 @@ impl App {
         let rollover = stats::rollover(&samples).share();
         let record = TestRecord {
             ts: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
-            source: match (words, self.bench) {
-                (false, _) => "file".into(),
-                (true, true) => "bench".into(),
-                (true, false) => "words".into(),
+            source: match (&self.material, self.bench) {
+                (Material::File { .. }, _) => "file".into(),
+                (Material::Code { .. }, _) => "code".into(),
+                (Material::Words, true) => "bench".into(),
+                (Material::Words, false) => "words".into(),
             },
             net_wpm: metrics.net_wpm,
             raw_wpm: metrics.raw_wpm,
@@ -280,7 +303,7 @@ impl App {
             pairs: moved(self.stats.weak_pairs(SHOWN)),
             save_error,
         });
-        if words {
+        if !matches!(self.material, Material::File { .. }) {
             self.upcoming = Some(self.word_test());
         }
     }

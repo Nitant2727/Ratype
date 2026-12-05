@@ -58,6 +58,9 @@ fn typing(frame: &mut Frame, app: &App, now_ms: u64, rows: &[Rect]) {
     } else if app.is_bench() {
         header.push(dim("  benchmark"));
     } else {
+        if let Some(name) = app.code_name() {
+            header.push(dim(format!("  {name}")));
+        }
         if !app.focus().is_empty() {
             header.push(dim("  training "));
             header.extend(chips(app.focus()));
@@ -142,12 +145,16 @@ fn results(frame: &mut Frame, app: &App, outcome: &Outcome, rows: &[Rect]) {
     } else if app.upcoming_is_bench() {
         Line::from(vec![dim("next           "), Span::raw("benchmark")])
     } else if app.upcoming_focus().is_empty() {
-        Line::from(vec![dim("next drill     "), dim("random words")])
+        Line::from(vec![dim("next drill     "), dim(if app.code_name().is_some() { "random code" } else { "random words" })])
     } else {
         let mut spans = vec![dim("next drill     ")];
         spans.extend(chips(app.upcoming_focus()));
         if !app.upcoming_control().is_empty() {
             spans.push(dim(format!("   control {}", app.upcoming_control().join(" · "))));
+        }
+        // What the drill's focus costs you today, so a common key outranks a rare one.
+        if app.upcoming_worth_wpm() >= 0.05 {
+            spans.push(Span::styled(format!("   +{:.1} wpm", app.upcoming_worth_wpm()), Style::new().fg(BETTER)));
         }
         Line::from(spans)
     };

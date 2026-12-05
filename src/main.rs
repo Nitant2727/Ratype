@@ -8,7 +8,7 @@ use ratatui::crossterm::terminal::{
 use ratatui::{DefaultTerminal, Terminal, TerminalOptions, Viewport};
 use ratype::app::{App, Material};
 use ratype::stats::{self, Stats, TestRecord, Weak};
-use ratype::{source, ui};
+use ratype::{code, source, ui, words};
 use std::io::{self, stdout, IsTerminal, Read};
 use std::path::Path;
 use std::process::ExitCode;
@@ -18,13 +18,15 @@ const USAGE: &str = "\
 ratype - a typing trainer that learns your weak keys
 
 usage:
-  ratype [-i] [FILE | -]
+  ratype [-i] [FILE | - | --from PATH]
   ratype stats
 
-  FILE          practise on your own text or code
+  FILE          practise on your own text or code, line by line
   -             practise on text piped in on stdin
+  --from PATH   drills built from short pieces of the code in a folder or file,
+                picked for your weak keys and symbols (git-ignored files are skipped)
   -i, --inline  run in five rows under the prompt, not fullscreen
-  stats         print your speed, weakest keys and weakest pairs
+  stats         print your speed, weakest keys and what is worth fixing first
   -h, --help    show this help
 
 keys: tab next text, ctrl+r restart, esc quit";
@@ -32,8 +34,15 @@ keys: tab next text, ctrl+r restart, esc quit";
 /// Longest line of own material before it is split; a passage is several such lines.
 const MAX_LINE: usize = 60;
 
+/// What a training session practises on.
+enum Input {
+    Words,
+    File(String),
+    Code(String),
+}
+
 enum Command {
-    Train { inline: bool, input: Option<String> },
+    Train { inline: bool, input: Input },
     Stats,
     Help,
 }
@@ -63,19 +72,26 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut inline, mut input, mut stats) = (false, None, false);
-    for arg in args {
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let (mut inline, mut file, mut from, mut stats) = (false, None, None, false);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
             "-i" | "--inline" => inline = true,
-            "stats" if input.is_none() && !stats => stats = true,
+            "--from" => from = Some(args.next().ok_or("--from needs a folder or file")?),
+            "stats" if file.is_none() && !stats => stats = true,
             flag if flag.starts_with('-') && flag != "-" => return Err(format!("unknown option {flag}")),
             _ if stats => return Err("stats takes no other arguments".into()),
-            _ if input.is_some() => return Err("only one file can be given".into()),
-            _ => input = Some(arg),
+            _ if file.is_some() => return Err("only one file can be given".into()),
+            _ => file = Some(arg),
         }
     }
+    let input = match (file, from) {
+        (Some(_), Some(_)) => return Err("give a file or --from, not both".into()),
+        (Some(file), None) => Input::File(file),
+        (None, Some(path)) => Input::Code(path),
+        (None, None) => Input::Words,
+    };
     Ok(if stats { Command::Stats } else { Command::Train { inline, input } })
 }
 
@@ -88,9 +104,18 @@ fn history() -> Result<(Vec<TestRecord>, String), String> {
     Ok((history, path.display().to_string()))
 }
 
-fn material(input: Option<String>) -> Result<Material, String> {
-    let Some(input) = input else {
-        return Ok(Material::Words);
+fn material(input: Input) -> Result<Material, String> {
+    let base = |path: &str| Path::new(path).file_name().map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
+    let input = match input {
+        Input::Words => return Ok(Material::Words),
+        Input::Code(path) => {
+            let tokens = code::mine(Path::new(&path)).map_err(|e| format!("cannot read {path}: {e}"))?;
+            if tokens.is_empty() {
+                return Err(format!("{path}: no code found to build drills from"));
+            }
+            return Ok(Material::Code { name: base(&path), tokens });
+        }
+        Input::File(file) => file,
     };
     let (name, bytes) = if input == "-" {
         let mut bytes = Vec::new();
@@ -98,8 +123,7 @@ fn material(input: Option<String>) -> Result<Material, String> {
         ("stdin".to_string(), bytes)
     } else {
         let bytes = std::fs::read(&input).map_err(|e| format!("cannot read {input}: {e}"))?;
-        let name = Path::new(&input).file_name().map_or(input.clone(), |n| n.to_string_lossy().into_owned());
-        (name, bytes)
+        (base(&input), bytes)
     };
     let text = String::from_utf8(bytes).map_err(|_| format!("{name}: not UTF-8 text"))?;
     let lines = source::clean(&text, MAX_LINE);
@@ -109,7 +133,7 @@ fn material(input: Option<String>) -> Result<Material, String> {
     Ok(Material::File { name, lines, next: 0 })
 }
 
-fn train(inline: bool, input: Option<String>) -> Result<(), String> {
+fn train(inline: bool, input: Input) -> Result<(), String> {
     let material = material(input)?;
     if !stdout().is_terminal() {
         return Err("needs an interactive terminal (output is redirected)".into());
@@ -270,7 +294,17 @@ fn report(history: &[TestRecord], path: &str) -> String {
         }
         None => "rollover  not enough key releases seen yet (some terminals do not report them)\n".to_string(),
     };
-    out += &format!("\ndo drills work?\n  {}\n\n", verdict(history));
+    out += &format!("\ndo drills work?\n  {}\n", verdict(history));
+    // Ranked by what fixing each would buy: how slow it is times how often it comes up.
+    let gains = words::gains(&stats);
+    if !gains.is_empty() {
+        out += "\nworth fixing first\n";
+        for gain in gains.iter().take(6) {
+            let label: String = gain.label.chars().map(|c| if c == ' ' { '␣' } else { c }).collect();
+            out += &format!("  {label:<3} +{:.1} wpm\n", gain.wpm);
+        }
+    }
+    out += "\n";
     out += "weakest keys\n";
     out += &list(stats.weak_keys(8), "none yet: a key needs 8 tries first");
     out += "\nweakest pairs\n";
