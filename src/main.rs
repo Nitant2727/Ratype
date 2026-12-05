@@ -32,6 +32,7 @@ usage:
   -i, --inline  run in five rows under the prompt, not fullscreen
   stats         print your speed, weakest keys and what is worth fixing first
   -h, --help    show this help
+  -V, --version print the version
 
 while typing: tab next text, ctrl+r restart, esc quit
 in a key drill: ctrl+q quit (esc, tab and ctrl+c are bindings there)";
@@ -51,6 +52,7 @@ enum Command {
     Keys { inline: bool, set: String },
     Stats,
     Help,
+    Version,
 }
 
 fn main() -> ExitCode {
@@ -64,6 +66,10 @@ fn main() -> ExitCode {
     let result = match command {
         Command::Help => {
             println!("{USAGE}");
+            Ok(())
+        }
+        Command::Version => {
+            println!("ratype {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Command::Stats => history().map(|(history, path)| print!("{}{}", report(&history, &path), key_report())),
@@ -84,6 +90,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
             "-i" | "--inline" => inline = true,
             "--from" => from = Some(args.next().ok_or("--from needs a folder or file")?),
             "stats" if file.is_none() && !stats => stats = true,

@@ -6,6 +6,45 @@ Written in Rust with [ratatui](https://ratatui.rs).
 
 ## Install
 
+Linux, macOS and Git Bash on Windows:
+
+```
+curl -fsSL https://raw.githubusercontent.com/Nitant2727/Ratype/main/install.sh | sh
+```
+
+This installs `ratype` to `~/.local/bin` and tells you if that folder is not on your `PATH`.
+
+PowerShell on Windows:
+
+```
+irm https://raw.githubusercontent.com/Nitant2727/Ratype/main/install.ps1 | iex
+```
+
+This installs `ratype.exe` to `%LOCALAPPDATA%\Programs\ratype` and adds that folder to your user `PATH`. Open a new terminal afterwards.
+
+Both scripts download the binary for your system from the latest release, check its SHA-256 against the checksum published next to it, and install nothing if they differ. Two environment variables change what they do:
+
+- `RATYPE_INSTALL_DIR` installs somewhere else. The PowerShell script then leaves your `PATH` alone.
+- `RATYPE_BASE_URL` downloads from another place than the latest GitHub release.
+
+To read the script before running it:
+
+```
+curl -fsSL https://raw.githubusercontent.com/Nitant2727/Ratype/main/install.sh -o install.sh
+less install.sh
+sh install.sh
+```
+
+```
+irm https://raw.githubusercontent.com/Nitant2727/Ratype/main/install.ps1 -OutFile install.ps1
+notepad install.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+Prebuilt binaries exist for Linux (x86_64, arm64), macOS (Apple silicon, Intel) and Windows (x86_64).
+
+### From source
+
 Needs a Rust toolchain.
 
 ```
