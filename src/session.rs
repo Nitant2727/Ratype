@@ -14,7 +14,8 @@ pub struct Metrics {
 
 #[derive(Debug, Clone, Copy)]
 enum Event {
-    Typed { pos: usize, ch: char, at_ms: u64 },
+    /// `up_ms` is the release time, once one is seen.
+    Typed { pos: usize, ch: char, at_ms: u64, up_ms: Option<u64> },
     Backspace { at_ms: u64 },
 }
 
@@ -60,8 +61,23 @@ impl Session {
             pos: self.typed.len(),
             ch,
             at_ms,
+            up_ms: None,
         });
         self.typed.push(ch);
+    }
+
+    /// Records that `ch` was released at `at_ms`: the release time goes to the most recent
+    /// keystroke that typed `ch` (ignoring ASCII case) and has none yet. Works after the
+    /// test has finished; never starts the test or changes the buffer.
+    pub fn release(&mut self, ch: char, at_ms: u64) {
+        for ev in self.log.iter_mut().rev() {
+            if let Event::Typed { ch: c, up_ms, .. } = ev {
+                if up_ms.is_none() && c.eq_ignore_ascii_case(&ch) {
+                    *up_ms = Some(at_ms);
+                    return;
+                }
+            }
+        }
     }
 
     pub fn backspace(&mut self, at_ms: u64) {
@@ -128,9 +144,11 @@ impl Session {
 
     pub fn samples(&self) -> Vec<KeySample> {
         let mut out = Vec::new();
+        let start = self.log.first().map_or(0, Event::at_ms);
+        let since_start = |t: u64| u32::try_from(t.saturating_sub(start)).unwrap_or(u32::MAX);
         let mut prev_event: Option<Event> = None;
         for ev in &self.log {
-            if let Event::Typed { pos, ch, at_ms } = *ev {
+            if let Event::Typed { pos, ch, at_ms, up_ms } = *ev {
                 let key = self.target[pos];
                 let correct = ch == key;
                 let ms = match prev_event {
@@ -138,6 +156,7 @@ impl Session {
                         pos: p,
                         ch: c,
                         at_ms: t,
+                        ..
                     }) if correct && c == self.target[p] => {
                         let dt = at_ms.saturating_sub(t);
                         if dt <= MAX_GAP_MS {
@@ -153,6 +172,8 @@ impl Session {
                     prev: if pos == 0 { None } else { Some(self.target[pos - 1]) },
                     ms,
                     correct,
+                    at: since_start(at_ms),
+                    up: up_ms.map(since_start),
                 });
             }
             prev_event = Some(*ev);

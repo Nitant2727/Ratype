@@ -12,4 +12,10 @@ pub struct KeySample {
     pub ms: Option<u32>,
     /// Whether the typed character matched `key`.
     pub correct: bool,
+    /// Press time in ms since the first keystroke of the test.
+    #[serde(default)]
+    pub at: u32,
+    /// Release time in ms on the same clock as `at`; `None` when no release was seen.
+    #[serde(default)]
+    pub up: Option<u32>,
 }

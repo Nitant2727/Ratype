@@ -140,7 +140,7 @@ impl App {
                 let drill = self
                     .upcoming
                     .take()
-                    .unwrap_or_else(|| words::generate(&self.stats, WORD_COUNT, &mut self.rng));
+                    .unwrap_or_else(|| words::generate(&self.stats, &[], WORD_COUNT, &mut self.rng));
                 self.text = drill.text;
                 self.focus = drill.focus;
             }
@@ -176,6 +176,7 @@ impl App {
             accuracy: metrics.accuracy,
             elapsed_ms: metrics.elapsed_ms,
             samples,
+            arms: Vec::new(),
         };
         let save_error = match &self.history_path {
             Some(path) => stats::append_record(path, &record).err().map(|e| e.to_string()),
@@ -205,7 +206,7 @@ impl App {
             save_error,
         });
         if matches!(self.material, Material::Words) {
-            self.upcoming = Some(words::generate(&self.stats, WORD_COUNT, &mut self.rng));
+            self.upcoming = Some(words::generate(&self.stats, &[], WORD_COUNT, &mut self.rng));
         }
     }
 }
