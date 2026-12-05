@@ -1,0 +1,113 @@
+# Neovim normal-mode bindings, in the order they are introduced.
+# One card per line: the keys, a double colon, then what they do. Alternative keys are separated by " | ".
+# Keys use Vim notation: <Esc> <CR> <Tab> <C-d>; everything else is typed as shown.
+
+# moving
+h :: left one character
+j :: down one line
+k :: up one line
+l :: right one character
+w :: start of the next word
+b :: start of the previous word
+e :: end of the word
+0 :: first column of the line
+^ :: first non-blank character of the line
+$ :: end of the line
+gg :: first line of the file
+G :: last line of the file
+
+# entering and leaving insert mode
+i :: insert before the cursor
+a :: append after the cursor
+I :: insert at the first non-blank of the line
+A :: append at the end of the line
+o :: open a new line below
+O :: open a new line above
+<Esc> :: back to normal mode
+
+# simple edits
+x :: delete the character under the cursor
+dd :: delete the line
+yy :: yank (copy) the line
+p :: put (paste) after the cursor
+P :: put (paste) before the cursor
+u :: undo
+<C-r> :: redo
+. :: repeat the last change
+
+# operators
+dw :: delete to the start of the next word
+cw :: change to the end of the word
+D :: delete to the end of the line
+C :: change to the end of the line
+cc :: change the whole line
+J :: join the next line onto this one
+~ :: switch the case of the character under the cursor
+>> :: indent the line
+<< :: unindent the line
+
+# text objects
+diw :: delete inner word
+ciw :: change inner word
+yiw :: yank inner word
+daw :: delete a word and the space around it
+ci( | ci) | cib :: change inside parentheses
+ci" :: change inside double quotes
+di{ | di} | diB :: delete inside braces
+dap :: delete a paragraph
+cit :: change inside a tag block
+
+# searching and jumping
+* :: search forward for the word under the cursor
+# :: search backward for the word under the cursor
+n :: next search match
+N :: previous search match
+; :: repeat the last f, t, F or T
+, :: repeat the last f, t, F or T the other way
+% :: jump to the matching bracket
+{ :: back one paragraph
+} :: forward one paragraph
+<C-o> :: jump back to the older cursor position
+<C-i> | <Tab> :: jump forward to the newer cursor position
+'' :: back to the line you jumped from
+gd :: go to the local declaration
+gi :: insert where insert mode was last left
+
+# scrolling
+<C-d> :: scroll down half a screen
+<C-u> :: scroll up half a screen
+<C-f> :: scroll forward one screen
+<C-b> :: scroll back one screen
+zz :: centre the cursor line on screen
+zt :: cursor line to the top of the screen
+zb :: cursor line to the bottom of the screen
+H :: cursor to the top line of the screen
+M :: cursor to the middle line of the screen
+L :: cursor to the bottom line of the screen
+
+# visual mode
+v :: start characterwise visual mode
+V :: start linewise visual mode
+<C-v> :: start blockwise visual mode
+gv :: reselect the last visual area
+
+# windows
+<C-w>s :: split the window in two, one above the other
+<C-w>v :: split the window in two, side by side
+<C-w>w :: go to the next window
+<C-w>h :: go to the window on the left
+<C-w>j :: go to the window below
+<C-w>k :: go to the window above
+<C-w>l :: go to the window on the right
+<C-w>c :: close the window
+<C-w>o :: close all other windows
+
+# macros, case and files
+qa :: start recording a macro into register a
+@a :: run the macro in register a
+@@ :: run the last macro again
+gUiw :: make the inner word uppercase
+guiw :: make the inner word lowercase
+:w<CR> :: write the file
+:q<CR> :: quit the window
+ZZ :: write the file if it changed and close the window

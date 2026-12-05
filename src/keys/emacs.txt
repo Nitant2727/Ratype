@@ -1,0 +1,106 @@
+# GNU Emacs bindings from the GNU Emacs Reference Card, in the order they are introduced.
+# One card per line: the keys, a double colon, then what they do. Alternative keys are separated by " | ".
+# Keys use Emacs notation: C- is Ctrl, M- is Alt (Meta), SPC RET TAB DEL ESC are named keys.
+
+# moving
+C-f :: forward one character
+C-b :: back one character
+C-n :: next line
+C-p :: previous line
+C-a :: beginning of the line
+C-e :: end of the line
+M-f :: forward one word
+M-b :: back one word
+M-< :: beginning of the buffer
+M-> :: end of the buffer
+
+# files and leaving
+C-x C-f :: read a file into Emacs
+C-x C-s :: save the file
+C-g :: abort the command you are in the middle of
+C-x C-c :: exit Emacs
+
+# killing and yanking
+C-d :: delete the character forward
+M-d :: kill the word forward
+M-DEL :: kill the word backward
+C-k :: kill to the end of the line
+C-SPC | C-@ :: set the mark here
+C-w :: kill the region
+M-w :: copy the region to the kill ring
+C-y :: yank back the last thing killed
+M-y :: replace the last yank with the previous kill
+C-/ | C-_ | C-x u :: undo an unwanted change
+
+# searching and replacing
+C-s :: search forward
+C-r :: search backward
+M-% :: interactively replace a text string
+C-M-s :: regular expression search
+
+# scrolling and bigger moves
+C-v :: scroll to the next screen
+M-v :: scroll to the previous screen
+C-l :: scroll the current line to the centre
+M-a :: back one sentence
+M-e :: forward one sentence
+M-{ :: back one paragraph
+M-} :: forward one paragraph
+M-g g :: go to a line by number
+M-m :: back to the indentation
+
+# buffers and windows
+C-x b :: select another buffer
+C-x C-b :: list all buffers
+C-x k :: kill a buffer
+C-x 1 :: delete all other windows
+C-x 2 :: split the window, above and below
+C-x 3 :: split the window, side by side
+C-x 0 :: delete this window
+C-x o :: switch the cursor to another window
+C-M-v :: scroll the other window
+
+# marking
+C-x C-x :: exchange point and mark
+M-h :: mark the paragraph
+C-x h :: mark the entire buffer
+M-@ :: mark a word
+
+# changing text
+C-t :: transpose characters
+M-t :: transpose words
+C-x C-t :: transpose lines
+M-u :: uppercase the word
+M-l :: lowercase the word
+M-c :: capitalize the word
+C-o :: insert a newline after point
+C-x C-o :: delete the blank lines around point
+M-^ :: join the line with the previous one
+M-\ :: delete all white space around point
+M-SPC :: put exactly one space at point
+M-q :: fill the paragraph
+M-; :: indent for a comment
+M-k :: kill the sentence forward
+M-z :: kill through the next occurrence of a character
+
+# more files, help and commands
+C-x s :: save all files
+C-x C-w :: write the buffer to a specified file
+C-x i :: insert the contents of another file
+C-h k :: describe the function a key runs
+C-h f :: describe a function
+C-h a :: show commands matching a string
+M-x :: run a command by name
+M-! :: execute a shell command
+M-. :: find a definition
+M-/ :: expand the previous word dynamically
+M-: :: read and evaluate an expression in the minibuffer
+C-x C-e :: evaluate the expression before point
+
+# macros and rectangles
+C-x ( :: start defining a keyboard macro
+C-x ) :: end the keyboard macro definition
+C-x e :: execute the last keyboard macro
+C-x r k :: kill the rectangle
+C-x r y :: yank the rectangle
+C-x r t :: prefix each line of the rectangle with a string
