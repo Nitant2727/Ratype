@@ -181,9 +181,6 @@ pub fn cards(notation: Notation, text: &str) -> Result<Vec<Card>, String> {
             return Err(format!("line {n}: expected \"keys :: what\""));
         };
         let what = what.trim();
-        if what.is_empty() {
-            return Err(format!("line {n}: no description"));
-        }
         let alternatives: Vec<&str> = keys.split(" | ").collect();
         let answers = alternatives
             .iter()
@@ -422,6 +419,8 @@ pub struct KeysApp {
     learned_before: usize,
     summary: Option<Summary>,
     quit: bool,
+    /// The current card had no attempts when its prompt started.
+    new: bool,
 }
 
 impl KeysApp {
@@ -429,6 +428,7 @@ impl KeysApp {
         let deck = Deck::new(cards, set, history);
         let current = deck.pick(None, &mut rng);
         let learned_before = deck.learned();
+        let new = deck.progress(current).attempts == 0;
         KeysApp {
             set: set.to_string(),
             deck,
@@ -443,6 +443,7 @@ impl KeysApp {
             learned_before,
             summary: None,
             quit: false,
+            new,
         }
     }
 
@@ -521,6 +522,11 @@ impl KeysApp {
         self.revealed
     }
 
+    /// The current card had never been attempted when this prompt started; false while a summary shows.
+    pub fn is_new(&self) -> bool {
+        self.new && self.summary.is_none()
+    }
+
     /// (1-based number of the current prompt, ROUND).
     pub fn position(&self) -> (usize, usize) {
         (self.prompt + 1, ROUND)
@@ -543,6 +549,7 @@ impl KeysApp {
 
     fn next_card(&mut self, now_ms: u64) {
         self.current = self.deck.pick(Some(self.current), &mut self.rng);
+        self.new = self.deck.progress(self.current).attempts == 0;
         self.start = Some(now_ms);
         self.typed.clear();
         self.revealed = false;
