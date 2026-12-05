@@ -9,11 +9,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const WORD_COUNT: usize = 30;
 const PASSAGE_CHARS: usize = 200;
 const SHOWN: usize = 4;
+/// A benchmark is compared with the average of this many benchmarks before it.
+const BENCH_COMPARED: usize = 5;
 
 /// Where practice text comes from.
 pub enum Material {
     Words,
     File { name: String, lines: Vec<String>, next: usize },
+}
+
+/// A word test: a drill built around weak keys, or a plain benchmark that measures speed.
+enum WordTest {
+    Drill(Drill),
+    Bench(String),
 }
 
 /// A weak key or pair after a test, with its speed before that test when there was enough data.
@@ -25,7 +33,10 @@ pub struct Moved {
 /// What the results screen shows.
 pub struct Outcome {
     pub metrics: Metrics,
-    pub avg_wpm: Option<f64>,
+    /// Average of the benchmarks before this one; only set when this test was a benchmark.
+    pub bench_avg: Option<f64>,
+    /// Share of keys pressed before the previous key was released, when releases were seen.
+    pub rollover: Option<f64>,
     pub keys: Vec<Moved>,
     pub pairs: Vec<Moved>,
     pub save_error: Option<String>,
@@ -33,14 +44,17 @@ pub struct Outcome {
 
 pub struct App {
     material: Material,
+    history: Vec<TestRecord>,
     stats: Stats,
     history_path: Option<PathBuf>,
-    past_wpm: Vec<f64>,
     rng: fastrand::Rng,
     text: String,
     passage_start: usize,
+    bench: bool,
     focus: Vec<String>,
-    upcoming: Option<Drill>,
+    control: Vec<String>,
+    arms: Vec<(String, String)>,
+    upcoming: Option<WordTest>,
     session: Session,
     outcome: Option<Outcome>,
     quit: bool,
@@ -55,13 +69,16 @@ impl App {
     ) -> App {
         let mut app = App {
             material,
+            history: history.to_vec(),
             stats: Stats::from_history(history),
             history_path,
-            past_wpm: history.iter().map(|r| r.net_wpm).collect(),
             rng,
             text: String::new(),
             passage_start: 0,
+            bench: false,
             focus: Vec::new(),
+            control: Vec::new(),
+            arms: Vec::new(),
             upcoming: None,
             session: Session::new(" "),
             outcome: None,
@@ -79,14 +96,38 @@ impl App {
         self.outcome.as_ref()
     }
 
-    /// What the current drill trains; empty for file material or before there is data.
+    /// Whether the current test is a benchmark: plain words, the only tests speed is judged on.
+    pub fn is_bench(&self) -> bool {
+        self.bench
+    }
+
+    /// What the current drill trains; empty for file material, benchmarks or before there is data.
     pub fn focus(&self) -> &[String] {
         &self.focus
     }
 
+    /// Weak keys the current drill holds back, so drilled keys have something to be compared with.
+    pub fn control(&self) -> &[String] {
+        &self.control
+    }
+
+    pub fn upcoming_is_bench(&self) -> bool {
+        matches!(self.upcoming, Some(WordTest::Bench(_)))
+    }
+
     /// What the next drill will train, known once a test has finished.
     pub fn upcoming_focus(&self) -> &[String] {
-        self.upcoming.as_ref().map_or(&[], |d| &d.focus)
+        match &self.upcoming {
+            Some(WordTest::Drill(drill)) => &drill.focus,
+            _ => &[],
+        }
+    }
+
+    pub fn upcoming_control(&self) -> &[String] {
+        match &self.upcoming {
+            Some(WordTest::Drill(drill)) => &drill.control,
+            _ => &[],
+        }
     }
 
     /// For file material: name, first line of the current passage, first line of the next
@@ -104,6 +145,11 @@ impl App {
 
     pub fn on_key(&mut self, key: KeyEvent, now_ms: u64) {
         if key.kind == KeyEventKind::Release {
+            match key.code {
+                KeyCode::Char(ch) => self.session.release(ch, now_ms),
+                KeyCode::Enter => self.session.release('\n', now_ms),
+                _ => {}
+            }
             return;
         }
         // AltGr arrives as Ctrl+Alt on Windows and types a character, so only a bare Ctrl is a command.
@@ -113,10 +159,10 @@ impl App {
             KeyCode::Esc => self.quit = true,
             KeyCode::Char('c') if command => self.quit = true,
             KeyCode::Tab => self.next(),
-            KeyCode::Char('r') if command => self.retry(),
+            KeyCode::Char('r') if command => self.again(),
             _ if self.outcome.is_some() => match key.code {
                 KeyCode::Enter => self.next(),
-                KeyCode::Char('r') => self.retry(),
+                KeyCode::Char('r') => self.again(),
                 KeyCode::Char('q') => self.quit = true,
                 _ => {}
             },
@@ -134,23 +180,49 @@ impl App {
         }
     }
 
-    fn next(&mut self) {
-        match &mut self.material {
-            Material::Words => {
-                let drill = self
-                    .upcoming
-                    .take()
-                    .unwrap_or_else(|| words::generate(&self.stats, &[], WORD_COUNT, &mut self.rng));
-                self.text = drill.text;
-                self.focus = drill.focus;
-            }
-            Material::File { lines, next, .. } => {
-                self.passage_start = *next;
-                let (text, after) = source::passage(lines, *next, PASSAGE_CHARS);
-                self.text = text;
-                *next = after;
-            }
+    /// The first word test and every fourth one is a benchmark; the rest are drills.
+    fn word_test(&mut self) -> WordTest {
+        if stats::bench_due(&self.history) {
+            WordTest::Bench(words::benchmark(WORD_COUNT, &mut self.rng))
+        } else {
+            let arms = stats::current_arms(&self.history);
+            WordTest::Drill(words::generate(&self.stats, &arms, WORD_COUNT, &mut self.rng))
         }
+    }
+
+    fn next(&mut self) {
+        if let Material::File { lines, next, .. } = &mut self.material {
+            self.passage_start = *next;
+            let (text, after) = source::passage(lines, *next, PASSAGE_CHARS);
+            self.text = text;
+            *next = after;
+        } else {
+            let test = match self.upcoming.take() {
+                Some(test) => test,
+                None => self.word_test(),
+            };
+            self.bench = matches!(test, WordTest::Bench(_));
+            let drill = match test {
+                WordTest::Drill(drill) => drill,
+                // A benchmark trains nothing but carries the block's key pairs forward.
+                WordTest::Bench(text) => Drill {
+                    text,
+                    focus: Vec::new(),
+                    control: Vec::new(),
+                    arms: stats::current_arms(&self.history),
+                },
+            };
+            self.text = drill.text;
+            self.focus = drill.focus;
+            self.control = drill.control;
+            self.arms = drill.arms;
+        }
+        self.retry();
+    }
+
+    /// Typing a text you have already seen is practice, never a benchmark.
+    fn again(&mut self) {
+        self.bench = false;
         self.retry();
     }
 
@@ -165,27 +237,28 @@ impl App {
         let before = self.stats.clone();
         self.stats.record(&samples);
 
+        let words = matches!(self.material, Material::Words);
+        let bench_avg = if self.bench { stats::bench_average(&self.history, BENCH_COMPARED) } else { None };
+        let rollover = stats::rollover(&samples).share();
         let record = TestRecord {
             ts: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
-            source: match self.material {
-                Material::Words => "words".into(),
-                Material::File { .. } => "file".into(),
+            source: match (words, self.bench) {
+                (false, _) => "file".into(),
+                (true, true) => "bench".into(),
+                (true, false) => "words".into(),
             },
             net_wpm: metrics.net_wpm,
             raw_wpm: metrics.raw_wpm,
             accuracy: metrics.accuracy,
             elapsed_ms: metrics.elapsed_ms,
             samples,
-            arms: Vec::new(),
+            arms: if words { self.arms.clone() } else { Vec::new() },
         };
         let save_error = match &self.history_path {
             Some(path) => stats::append_record(path, &record).err().map(|e| e.to_string()),
             None => Some("no data directory on this system".into()),
         };
-
-        let avg_wpm = (!self.past_wpm.is_empty())
-            .then(|| self.past_wpm.iter().sum::<f64>() / self.past_wpm.len() as f64);
-        self.past_wpm.push(metrics.net_wpm);
+        self.history.push(record);
 
         let moved = |weak: Vec<Weak>| -> Vec<Moved> {
             weak.into_iter()
@@ -200,13 +273,14 @@ impl App {
         };
         self.outcome = Some(Outcome {
             metrics,
-            avg_wpm,
+            bench_avg,
+            rollover,
             keys: moved(self.stats.weak_keys(SHOWN)),
             pairs: moved(self.stats.weak_pairs(SHOWN)),
             save_error,
         });
-        if matches!(self.material, Material::Words) {
-            self.upcoming = Some(words::generate(&self.stats, &[], WORD_COUNT, &mut self.rng));
+        if words {
+            self.upcoming = Some(self.word_test());
         }
     }
 }

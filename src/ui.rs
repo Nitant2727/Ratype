@@ -55,9 +55,17 @@ fn typing(frame: &mut Frame, app: &App, now_ms: u64, rows: &[Rect]) {
     let mut header = vec![Span::styled("ratype", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))];
     if let Some((name, line, _, total)) = app.file_progress() {
         header.push(dim(format!("  {name}  line {line} of {total}")));
-    } else if !app.focus().is_empty() {
-        header.push(dim("  training "));
-        header.extend(chips(app.focus()));
+    } else if app.is_bench() {
+        header.push(dim("  benchmark"));
+    } else {
+        if !app.focus().is_empty() {
+            header.push(dim("  training "));
+            header.extend(chips(app.focus()));
+        }
+        // Keys held back from drills so their progress can be compared with the trained ones.
+        if !app.control().is_empty() {
+            header.push(dim(format!("   control {}", app.control().join(" · "))));
+        }
     }
     let header = Line::from(header);
     let header_width = header.width();
@@ -104,15 +112,22 @@ fn typing(frame: &mut Frame, app: &App, now_ms: u64, rows: &[Rect]) {
 
 fn results(frame: &mut Frame, app: &App, outcome: &Outcome, rows: &[Rect]) {
     let m = outcome.metrics;
-    let mut top = vec![
-        Span::styled(format!("{:.0} wpm", m.net_wpm), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
-        Span::raw(format!("   {:.0}% accuracy", m.accuracy)),
-        dim(format!("   raw {:.0}   {:.1}s", m.raw_wpm, m.elapsed_ms as f64 / 1000.0)),
-    ];
-    if let Some(avg) = outcome.avg_wpm {
+    let speed = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let mut top = Vec::new();
+    if app.is_bench() {
+        top.push(dim("benchmark "));
+    }
+    top.push(Span::styled(format!("{:.0} wpm", m.net_wpm), speed));
+    // Only benchmarks are compared over time: drills are loaded with weak keys, so their speed is not.
+    if let Some(avg) = outcome.bench_avg {
         let diff = m.net_wpm - avg;
         let (arrow, color) = if diff >= 0.0 { ('▲', BETTER) } else { ('▼', WRONG) };
-        top.push(Span::styled(format!("   {arrow} {:.0} vs average", diff.abs()), Style::new().fg(color)));
+        top.push(Span::styled(format!(" {arrow}{:.0}", diff.abs()), Style::new().fg(color)));
+    }
+    top.push(Span::raw(format!("   {:.0}% accuracy", m.accuracy)));
+    top.push(dim(format!("   {:.1}s", m.elapsed_ms as f64 / 1000.0)));
+    if let Some(share) = outcome.rollover {
+        top.push(dim(format!("   rollover {:.0}%", share * 100.0)));
     }
     frame.render_widget(Line::from(top), rows[0]);
 
@@ -124,11 +139,16 @@ fn results(frame: &mut Frame, app: &App, outcome: &Outcome, rows: &[Rect]) {
         Line::from(Span::styled(format!("not saved: {err}"), Style::new().fg(WRONG)))
     } else if let Some((name, _, line, total)) = app.file_progress() {
         Line::from(vec![dim("next           "), Span::raw(format!("{name} line {line} of {total}"))])
+    } else if app.upcoming_is_bench() {
+        Line::from(vec![dim("next           "), Span::raw("benchmark")])
     } else if app.upcoming_focus().is_empty() {
         Line::from(vec![dim("next drill     "), dim("random words")])
     } else {
         let mut spans = vec![dim("next drill     ")];
         spans.extend(chips(app.upcoming_focus()));
+        if !app.upcoming_control().is_empty() {
+            spans.push(dim(format!("   control {}", app.upcoming_control().join(" · "))));
+        }
         Line::from(spans)
     };
     frame.render_widget(next, rows[3]);

@@ -177,15 +177,46 @@ fn restore(inline: bool) {
     }
 }
 
+/// Compares keys that were drilled with keys that were randomly held back for the same block.
+fn verdict(history: &[TestRecord]) -> String {
+    let Some(proof) = stats::proof(history) else {
+        let done = history.iter().filter(|r| r.source != "file").count();
+        return format!(
+            "too early: a comparison needs a finished block of {} word tests with at least two weak keys ({done} so far)",
+            stats::BLOCK
+        );
+    };
+    let pace = |gain: f64| match gain.round() as i64 {
+        0 => "did not change".to_string(),
+        ms if ms > 0 => format!("got {ms} ms faster"),
+        ms => format!("got {} ms slower", -ms),
+    };
+    let summary = format!(
+        "drilled keys {}, held-back keys {}, over {} pairs",
+        pace(proof.trained_ms),
+        pace(proof.control_ms),
+        proof.pairs
+    );
+    // Adding 0.0 turns a rounded "-0" into "0".
+    let gap = |se: f64| format!("(difference {:.0} ± {se:.0} ms)", proof.diff_ms.round() + 0.0);
+    match proof.se_ms {
+        Some(se) if proof.pairs >= 8 && proof.diff_ms > 2.0 * se => format!("yes: {summary} {}", gap(se)),
+        Some(se) if proof.pairs >= 8 && proof.diff_ms < -2.0 * se => format!("no, they hurt: {summary} {}", gap(se)),
+        Some(se) if proof.pairs >= 8 => format!("no clear difference: {summary} {}", gap(se)),
+        _ => format!("not enough pairs to say: {summary}"),
+    }
+}
+
 fn report(history: &[TestRecord], path: &str) -> String {
     if history.is_empty() {
         return format!("No finished tests yet. Run `ratype` and finish one.\nHistory is kept in {path}\n");
     }
     let stats = Stats::from_history(history);
     let mean = |xs: &[f64]| xs.iter().sum::<f64>() / xs.len() as f64;
-    let wpm: Vec<f64> = history.iter().map(|r| r.net_wpm).collect();
+    // Speed is judged on benchmarks only: drills are loaded with weak keys and files vary.
+    let bench: Vec<f64> = history.iter().filter(|r| r.source == "bench").map(|r| r.net_wpm).collect();
     let acc: Vec<f64> = history.iter().map(|r| r.accuracy).collect();
-    let recent = wpm.len().saturating_sub(10);
+    let recent = acc.len().saturating_sub(10);
     let list = |items: Vec<Weak>, empty: &str| {
         if items.is_empty() {
             return format!("  {empty}\n");
@@ -209,14 +240,37 @@ fn report(history: &[TestRecord], path: &str) -> String {
     };
 
     let mut out = format!("{} tests   history: {path}\n\n", history.len());
-    out += &format!(
-        "speed     {:.0} wpm over the last {}   best {:.0}   all-time {:.0}\n",
-        mean(&wpm[recent..]),
-        wpm.len() - recent,
-        wpm.iter().cloned().fold(0.0, f64::max),
-        mean(&wpm)
-    );
-    out += &format!("accuracy  {:.0}% over the last {}\n\n", mean(&acc[recent..]), acc.len() - recent);
+    out += &match bench.len() {
+        0 => "speed     no benchmark yet: the next word test is one\n".to_string(),
+        n => {
+            let last = &bench[n.saturating_sub(5)..];
+            format!(
+                "speed     {:.0} wpm over the last {} benchmarks   best {:.0}   first {:.0}\n",
+                mean(last),
+                last.len(),
+                bench.iter().cloned().fold(0.0, f64::max),
+                bench[0]
+            )
+        }
+    };
+    out += &format!("accuracy  {:.0}% over the last {} tests\n", mean(&acc[recent..]), acc.len() - recent);
+    out += &match stats::rollover_history(history).share() {
+        Some(share) => {
+            let never: Vec<String> = stats::staccato_pairs(history, 5)
+                .iter()
+                // The same key twice in a row can never overlap itself.
+                .filter(|s| s.share < 0.1 && s.label.chars().nth(0) != s.label.chars().nth(1))
+                .map(|s| s.label.chars().map(|c| match c { ' ' => '␣', '\n' => '↵', c => c }).collect())
+                .collect();
+            format!(
+                "rollover  {:.0}% of keys pressed before the last one was released (fast typists: 40 to 70%)\n{}",
+                share * 100.0,
+                if never.is_empty() { String::new() } else { format!("          never overlapped: {}\n", never.join("  ")) }
+            )
+        }
+        None => "rollover  not enough key releases seen yet (some terminals do not report them)\n".to_string(),
+    };
+    out += &format!("\ndo drills work?\n  {}\n\n", verdict(history));
     out += "weakest keys\n";
     out += &list(stats.weak_keys(8), "none yet: a key needs 8 tries first");
     out += "\nweakest pairs\n";
