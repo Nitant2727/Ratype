@@ -1,4 +1,5 @@
 use crate::app::{App, Moved, Outcome};
+use crate::keys::{Chord, Key, KeysApp};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -16,20 +17,116 @@ const WRONG: Color = Color::Red;
 const BETTER: Color = Color::Green;
 
 pub fn render(frame: &mut Frame, app: &App, now_ms: u64) {
-    let area = block(frame.area());
-    if area.height < HEIGHT {
-        return;
-    }
-    // With room to spare, a blank row sets the text apart from the header and the key hints.
-    let gap = (area.height - HEIGHT) / 2;
-    let rows: Vec<Rect> = [0, 1 + gap, 2 + gap, 3 + gap, 4 + 2 * gap]
-        .iter()
-        .map(|y| Rect::new(area.x, area.y + y, area.width, 1))
-        .collect();
+    let Some(rows) = rows(frame.area()) else { return };
     match app.outcome() {
         Some(outcome) => results(frame, app, outcome, &rows),
         None => typing(frame, app, now_ms, &rows),
     }
+}
+
+/// The key-binding drill: what a binding does, the keys pressed so far, and the answer after a miss.
+pub fn render_keys(frame: &mut Frame, app: &KeysApp) {
+    let Some(rows) = rows(frame.area()) else { return };
+    let emacs = app.set() == "emacs";
+    let (learned, total) = app.learned();
+    let bold = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let hint = |text: &'static str, row: Rect, frame: &mut Frame| frame.render_widget(Line::from(dim(text)), row);
+
+    if let Some(summary) = app.summary() {
+        let mut top = vec![
+            Span::styled(format!("{} of {} right", summary.correct, summary.total), bold),
+            Span::raw(format!("   {:.1}s per binding", summary.mean_ms / 1000.0)),
+            dim(format!("   learned {learned} of {total}")),
+        ];
+        if summary.learned > summary.learned_before {
+            top.push(Span::styled(format!(" ▲{}", summary.learned - summary.learned_before), Style::new().fg(BETTER)));
+        }
+        frame.render_widget(Line::from(top), rows[0]);
+
+        let mut slowest = vec![dim("slowest   ")];
+        for (keys, ms) in &summary.slowest {
+            slowest.push(Span::styled(keys.clone(), Style::new().fg(ACCENT)));
+            slowest.push(Span::raw(format!(" {:.1}s   ", *ms as f64 / 1000.0)));
+        }
+        frame.render_widget(Line::from(slowest), rows[1]);
+
+        let mut missed = vec![dim("missed    ")];
+        if summary.missed.is_empty() {
+            missed.push(dim("none"));
+        }
+        for keys in &summary.missed {
+            missed.push(Span::styled(format!("{keys}   "), Style::new().fg(WRONG)));
+        }
+        frame.render_widget(Line::from(missed), rows[2]);
+
+        if let Some(err) = &summary.save_error {
+            frame.render_widget(Line::from(Span::styled(format!("not saved: {err}"), Style::new().fg(WRONG))), rows[3]);
+        }
+        hint("enter next round   ctrl+q quit", rows[4], frame);
+        return;
+    }
+
+    let (at, of) = app.position();
+    let header = vec![
+        Span::styled("ratype", bold),
+        dim(format!("  {} keys   learned {learned} of {total}", app.set())),
+    ];
+    frame.render_widget(Line::from(header), rows[0]);
+    frame.render_widget(Line::from(dim(format!("{at}/{of}"))).right_aligned(), rows[0]);
+
+    frame.render_widget(Line::from(Span::raw(app.card().what.clone())), rows[2]);
+    let pressed: String = app.typed().iter().map(|c| chord(c, emacs)).collect::<Vec<_>>().join(if emacs { " " } else { "" });
+    let answer = if app.revealed() {
+        // After a miss the answer stays up until it has been pressed correctly.
+        let mut spans = vec![Span::styled(app.card().keys.clone(), Style::new().fg(WRONG)), dim("   press it to go on")];
+        if !pressed.is_empty() {
+            spans.push(Span::styled(format!("   {pressed}"), Style::new().fg(ACCENT)));
+        }
+        Line::from(spans)
+    } else {
+        Line::from(Span::styled(pressed, Style::new().fg(ACCENT)))
+    };
+    frame.render_widget(answer, rows[3]);
+    hint("ctrl+q quit", rows[4], frame);
+}
+
+/// A pressed chord written the way its editor writes it.
+fn chord(chord: &Chord, emacs: bool) -> String {
+    let name = match (chord.key, emacs) {
+        (Key::Char(' '), true) => "SPC".to_string(),
+        (Key::Char(' '), false) => "Space".to_string(),
+        (Key::Char(c), _) => c.to_string(),
+        (Key::Esc, true) => "ESC".to_string(),
+        (Key::Esc, false) => "Esc".to_string(),
+        (Key::Enter, true) => "RET".to_string(),
+        (Key::Enter, false) => "CR".to_string(),
+        (Key::Tab, true) => "TAB".to_string(),
+        (Key::Tab, false) => "Tab".to_string(),
+        (Key::Backspace, true) => "DEL".to_string(),
+        (Key::Backspace, false) => "BS".to_string(),
+    };
+    let mods = format!("{}{}", if chord.ctrl { "C-" } else { "" }, if chord.alt { "M-" } else { "" });
+    match (emacs, mods.is_empty() && matches!(chord.key, Key::Char(c) if c != ' ')) {
+        (true, _) => format!("{mods}{name}"),
+        (false, true) => name,
+        (false, false) => format!("<{mods}{name}>"),
+    }
+}
+
+/// The five rows of the interface inside `area`, or None when it is too small.
+fn rows(area: Rect) -> Option<Vec<Rect>> {
+    let area = block(area);
+    if area.height < HEIGHT {
+        return None;
+    }
+    // With room to spare, a blank row sets the text apart from the header and the key hints.
+    let gap = (area.height - HEIGHT) / 2;
+    Some(
+        [0, 1 + gap, 2 + gap, 3 + gap, 4 + 2 * gap]
+            .iter()
+            .map(|y| Rect::new(area.x, area.y + y, area.width, 1))
+            .collect(),
+    )
 }
 
 /// Inline (a viewport exactly HEIGHT tall) hugs the left edge like shell output; fullscreen centres.

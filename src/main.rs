@@ -1,12 +1,13 @@
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::SetCursorStyle;
-use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::event::{self, Event, KeyEvent};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ratatui::{DefaultTerminal, Terminal, TerminalOptions, Viewport};
+use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport};
 use ratype::app::{App, Material};
+use ratype::keys::{self, KeysApp};
 use ratype::stats::{self, Stats, TestRecord, Weak};
 use ratype::{code, source, ui, words};
 use std::io::{self, stdout, IsTerminal, Read};
@@ -19,17 +20,21 @@ ratype - a typing trainer that learns your weak keys
 
 usage:
   ratype [-i] [FILE | - | --from PATH]
+  ratype [-i] keys vim|emacs
   ratype stats
 
   FILE          practise on your own text or code, line by line
   -             practise on text piped in on stdin
   --from PATH   drills built from short pieces of the code in a folder or file,
                 picked for your weak keys and symbols (git-ignored files are skipped)
+  keys EDITOR   drill Neovim or Emacs bindings: you see what a binding does and
+                press it; the ones you are slow or wrong on come back more often
   -i, --inline  run in five rows under the prompt, not fullscreen
   stats         print your speed, weakest keys and what is worth fixing first
   -h, --help    show this help
 
-keys: tab next text, ctrl+r restart, esc quit";
+while typing: tab next text, ctrl+r restart, esc quit
+in a key drill: ctrl+q quit (esc, tab and ctrl+c are bindings there)";
 
 /// Longest line of own material before it is split; a passage is several such lines.
 const MAX_LINE: usize = 60;
@@ -43,6 +48,7 @@ enum Input {
 
 enum Command {
     Train { inline: bool, input: Input },
+    Keys { inline: bool, set: String },
     Stats,
     Help,
 }
@@ -62,6 +68,7 @@ fn main() -> ExitCode {
         }
         Command::Stats => history().map(|(history, path)| print!("{}", report(&history, &path))),
         Command::Train { inline, input } => train(inline, input),
+        Command::Keys { inline, set } => drill_keys(inline, &set),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -73,18 +80,27 @@ fn main() -> ExitCode {
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut inline, mut file, mut from, mut stats) = (false, None, None, false);
+    let (mut inline, mut file, mut from, mut stats, mut set) = (false, None, None, false, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
             "-i" | "--inline" => inline = true,
             "--from" => from = Some(args.next().ok_or("--from needs a folder or file")?),
             "stats" if file.is_none() && !stats => stats = true,
+            "keys" if file.is_none() && !stats && set.is_none() => {
+                set = Some(args.next().ok_or("keys needs an editor: vim or emacs")?);
+            }
             flag if flag.starts_with('-') && flag != "-" => return Err(format!("unknown option {flag}")),
             _ if stats => return Err("stats takes no other arguments".into()),
             _ if file.is_some() => return Err("only one file can be given".into()),
             _ => file = Some(arg),
         }
+    }
+    if let Some(set) = set {
+        return match (file, from) {
+            (None, None) => Ok(Command::Keys { inline, set }),
+            _ => Err("keys takes only the editor name".into()),
+        };
     }
     let input = match (file, from) {
         (Some(_), Some(_)) => return Err("give a file or --from, not both".into()),
@@ -140,12 +156,65 @@ fn train(inline: bool, input: Input) -> Result<(), String> {
     }
     let (history, _) = history()?;
     let mut app = App::new(material, &history, stats::history_path(), fastrand::Rng::new());
+    show(inline, &mut app)
+}
 
+fn drill_keys(inline: bool, set: &str) -> Result<(), String> {
+    let (notation, text) = keys::builtin(set).ok_or(format!("unknown editor {set}: use vim or emacs"))?;
+    let cards = keys::cards(notation, text).map_err(|e| format!("{set} bindings: {e}"))?;
+    if !stdout().is_terminal() {
+        return Err("needs an interactive terminal (output is redirected)".into());
+    }
+    let path = keys::history_path();
+    let history = match &path {
+        Some(path) => keys::load(path).map_err(|e| format!("cannot read history {}: {e}", path.display()))?,
+        None => Vec::new(),
+    };
+    let mut app = KeysApp::new(set, cards, &history, path, fastrand::Rng::new());
+    show(inline, &mut app)
+}
+
+/// What the terminal loop needs from a typing test or a key drill.
+trait Screen {
+    fn draw(&self, frame: &mut Frame, now_ms: u64);
+    fn key(&mut self, key: KeyEvent, now_ms: u64);
+    fn tick(&mut self, _now_ms: u64) {}
+    fn done(&self) -> bool;
+}
+
+impl Screen for App {
+    fn draw(&self, frame: &mut Frame, now_ms: u64) {
+        ui::render(frame, self, now_ms);
+    }
+    fn key(&mut self, key: KeyEvent, now_ms: u64) {
+        self.on_key(key, now_ms);
+    }
+    fn done(&self) -> bool {
+        self.should_quit()
+    }
+}
+
+impl Screen for KeysApp {
+    fn draw(&self, frame: &mut Frame, _now_ms: u64) {
+        ui::render_keys(frame, self);
+    }
+    fn key(&mut self, key: KeyEvent, now_ms: u64) {
+        self.on_key(key, now_ms);
+    }
+    fn tick(&mut self, now_ms: u64) {
+        KeysApp::tick(self, now_ms);
+    }
+    fn done(&self) -> bool {
+        self.should_quit()
+    }
+}
+
+fn show(inline: bool, screen: &mut dyn Screen) -> Result<(), String> {
     let mut terminal = init(inline).map_err(|e| {
         restore(inline);
         format!("needs an interactive terminal: {e}")
     })?;
-    let result = run(&mut terminal, &mut app);
+    let result = run(&mut terminal, screen);
     if inline {
         // Leave the last frame in the scrollback and continue on the line below it.
         let bottom = terminal.get_frame().area().bottom().saturating_sub(1);
@@ -158,17 +227,18 @@ fn train(inline: bool, input: Input) -> Result<(), String> {
     result.map_err(|e| e.to_string())
 }
 
-fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+fn run(terminal: &mut DefaultTerminal, screen: &mut dyn Screen) -> io::Result<()> {
     let clock = Instant::now();
     let now = || clock.elapsed().as_millis() as u64;
-    while !app.should_quit() {
-        terminal.draw(|frame| ui::render(frame, app, now()))?;
+    while !screen.done() {
+        screen.tick(now());
+        terminal.draw(|frame| screen.draw(frame, now()))?;
         // Wait for a key, then take everything already queued so each gets its own timestamp
         // before the next redraw.
         let mut wait = Duration::from_millis(100);
         while event::poll(wait)? {
             if let Event::Key(key) = event::read()? {
-                app.on_key(key, now());
+                screen.key(key, now());
             }
             wait = Duration::ZERO;
         }
