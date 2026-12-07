@@ -84,6 +84,15 @@ ratype stats        print your speed, weakest keys and what is worth fixing firs
 
 Only finished tests are saved. Leaving a test with `Tab` or `Esc` records nothing.
 
+## Visuals
+
+Fullscreen mode draws two things from your own keystrokes, in braille dots:
+
+- **While you type**, every finished word grows a stalk under the text. Fast words grow tall, clean words flower, and a word with a miss comes up short and bent, even if you fixed it.
+- **On the results**, the finished test is drawn as a six-fold figure above the numbers. Time runs outward from the centre, a slow key pushes the line outward and dims it, and misses are marked in red. No two tests give the same figure.
+
+Both need room. The meadow shows when four rows are free under the text, and the figure when the terminal is at least 17 rows tall. `-i` shows neither. Colours are 24-bit in Windows Terminal and in terminals that set `COLORTERM`; elsewhere they fall back to the terminal's own sixteen colours.
+
 ## What the numbers mean
 
 - **wpm** is net speed: correct characters in the final text, divided by 5, per minute. Typing garbage of the right length scores 0.
