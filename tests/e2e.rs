@@ -413,7 +413,7 @@ fn benchmarks_measure_speed() {
     assert_eq!(sources().last().unwrap(), "bench");
     assert_eq!(app.outcome().expect("test finished").bench_avg, Some(first_wpm));
     let screen = rows(&draw(&app, 80, 24, ms).0);
-    assert!(screen[8].contains("benchmark") && screen[8].contains("▼"), "{screen:?}");
+    assert!(screen[16].contains("benchmark") && screen[16].contains("▼"), "{screen:?}");
 
     // A retried text is never a benchmark.
     press(&mut app, KeyCode::Char('r'), ms);
@@ -465,7 +465,7 @@ fn rollover_is_measured_from_key_releases() {
     let share = app.outcome().expect("test finished").rollover;
     assert!(share.is_some_and(|s| (0.45..=0.55).contains(&s)), "rollover {share:?}");
     let screen = rows(&draw(&app, 80, 24, last_press).0);
-    assert!(screen[8].contains("rollover"), "{screen:?}");
+    assert!(screen[16].contains("rollover"), "{screen:?}");
 
     let history = load_history(&path).unwrap();
     let samples = &history[0].samples;
@@ -909,4 +909,71 @@ fn key_bindings_are_drilled() {
     let (code, out, err) = run(&["--help"], &data);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("keys vim|emacs"), "{out}");
+}
+
+/// Braille cells (the visuals) in the given rows of a drawn screen.
+fn braille(screen: &[String], rows: std::ops::RangeInclusive<usize>) -> usize {
+    screen[rows].iter().flat_map(|r| r.chars()).filter(|c| ('\u{2800}'..='\u{28FF}').contains(c)).count()
+}
+
+#[test]
+fn visuals_are_drawn_from_keystrokes() {
+    let tmp = TempDir::new("visuals");
+    let path = tmp.path().join("history.jsonl");
+    let new_app = || App::new(file("t.txt", &["hello world"]), &[], Some(path.clone()), fastrand::Rng::with_seed(1));
+    let screen = |app: &App, width: u16, height: u16, ms: u64| rows(&draw(app, width, height, ms).0);
+
+    // Before any key: the block is where it was, and the meadow has its ground on the last row.
+    let mut clean = new_app();
+    let before = screen(&clean, 80, 24, 0);
+    assert!(before[10].starts_with(&format!("{}hello world", " ".repeat(8))), "{before:?}");
+    assert!(braille(&before, 23..=23) > 0, "{before:?}");
+    assert_eq!(braille(&before, 0..=15), 0, "{before:?}");
+
+    // "hello " typed cleanly: once grown, the first word's stalk rises into the rows over the ground.
+    let word = [('h', 0), ('e', 100), ('l', 200), ('l', 300), ('o', 400), (' ', 500)];
+    for (c, ms) in word {
+        press(&mut clean, KeyCode::Char(c), ms);
+    }
+    let grown = 400 + 900 + 100;
+    let after = screen(&clean, 80, 24, grown);
+    let (before_cells, clean_cells) = (braille(&before, 16..=22), braille(&after, 16..=22));
+    assert!(clean_cells > before_cells, "{before_cells} then {clean_cells}: {after:?}");
+
+    // The same keys with a corrected miss in the word: every kept key lands at the same time, the
+    // stalk comes up shorter.
+    let mut missed = new_app();
+    press(&mut missed, KeyCode::Char('h'), 0);
+    press(&mut missed, KeyCode::Char('x'), 50);
+    press(&mut missed, KeyCode::Backspace, 75);
+    for (c, ms) in &word[1..] {
+        press(&mut missed, KeyCode::Char(*c), *ms);
+    }
+    assert_eq!(missed.session().typed(), clean.session().typed());
+    let missed_screen = screen(&missed, 80, 24, grown);
+    let missed_cells = braille(&missed_screen, 16..=22);
+    assert!(missed_cells < clean_cells, "missed {missed_cells}, clean {clean_cells}: {missed_screen:?}");
+
+    // Inline, and fullscreen without room under the block, draw nothing while typing.
+    assert_eq!(braille(&screen(&clean, 80, 5, grown), 0..=4), 0);
+    assert_eq!(braille(&screen(&clean, 80, 12, grown), 0..=11), 0);
+
+    // Finish the test: the results sit at the bottom and the figure draws itself over them.
+    let last = type_text(&mut clean, &['w', 'o', 'r', 'l', 'd'], 600, 100) - 100;
+    assert!(clean.outcome().is_some());
+    let done = screen(&clean, 80, 24, last);
+    assert!(done[16].contains("wpm"), "{done:?}");
+    assert!(done[22].contains("tab next"), "{done:?}");
+    assert_eq!(braille(&done, 0..=23), 0, "{done:?}");
+    let drawn = screen(&clean, 80, 24, last + 1500);
+    assert!(braille(&drawn, 0..=14) > 0, "{drawn:?}");
+    assert_eq!(braille(&drawn, 15..=23), 0, "{drawn:?}");
+    assert!(drawn[16].contains("wpm"), "{drawn:?}");
+    assert!(drawn[22].contains("tab next"), "{drawn:?}");
+
+    // Too short for the figure: the results stay centred. Inline never draws it.
+    let short = screen(&clean, 80, 16, last + 1500);
+    assert_eq!(braille(&short, 0..=15), 0, "{short:?}");
+    assert!(short[4].contains("wpm"), "{short:?}");
+    assert_eq!(braille(&screen(&clean, 80, 5, last + 1500), 0..=4), 0);
 }
