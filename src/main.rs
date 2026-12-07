@@ -5,14 +5,16 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport};
+use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use ratype::app::{App, Material};
 use ratype::keys::{self, KeysApp};
 use ratype::stats::{self, Stats, TestRecord, Weak};
 use ratype::{code, source, ui, words};
-use std::io::{self, stdout, IsTerminal, Read};
+use std::cell::RefCell;
+use std::io::{self, stdout, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
@@ -217,15 +219,16 @@ impl Screen for KeysApp {
 }
 
 fn show(inline: bool, screen: &mut dyn Screen) -> Result<(), String> {
-    let mut terminal = init(inline).map_err(|e| {
+    let (mut terminal, frames) = init(inline).map_err(|e| {
         restore(inline);
         format!("needs an interactive terminal: {e}")
     })?;
-    let result = run(&mut terminal, screen);
+    let result = run(&mut terminal, &frames, screen);
     if inline {
         // Leave the last frame in the scrollback and continue on the line below it.
         let bottom = terminal.get_frame().area().bottom().saturating_sub(1);
         let _ = terminal.set_cursor_position((0, bottom));
+        let _ = frames.send();
     }
     restore(inline);
     if inline {
@@ -234,15 +237,45 @@ fn show(inline: bool, screen: &mut dyn Screen) -> Result<(), String> {
     result.map_err(|e| e.to_string())
 }
 
-fn run(terminal: &mut DefaultTerminal, screen: &mut dyn Screen) -> io::Result<()> {
+/// Holds everything ratatui writes for a frame so it reaches the terminal in one write. ratatui
+/// shows the cursor, flushes, and only then moves it to the caret; sent as it comes, the cursor
+/// is seen for a moment wherever the last redrawn cell was.
+#[derive(Clone, Default)]
+struct FrameBuffer(Rc<RefCell<Vec<u8>>>);
+
+impl Write for FrameBuffer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl FrameBuffer {
+    fn send(&self) -> io::Result<()> {
+        let mut out = stdout().lock();
+        out.write_all(&self.0.borrow())?;
+        out.flush()?;
+        self.0.borrow_mut().clear();
+        Ok(())
+    }
+}
+
+type Tty = Terminal<CrosstermBackend<FrameBuffer>>;
+
+fn run(terminal: &mut Tty, frames: &FrameBuffer, screen: &mut dyn Screen) -> io::Result<()> {
     let clock = Instant::now();
     let now = || clock.elapsed().as_millis() as u64;
     while !screen.done() {
         screen.tick(now());
         terminal.draw(|frame| screen.draw(frame, now()))?;
+        frames.send()?;
         // Wait for a key, then take everything already queued so each gets its own timestamp
-        // before the next redraw.
-        let mut wait = Duration::from_millis(100);
+        // before the next redraw. The wait is short enough for the fullscreen visuals to move.
+        let mut wait = Duration::from_millis(40);
         while event::poll(wait)? {
             if let Event::Key(key) = event::read()? {
                 screen.key(key, now());
@@ -255,7 +288,7 @@ fn run(terminal: &mut DefaultTerminal, screen: &mut dyn Screen) -> io::Result<()
 
 /// ratatui's own init/restore always leave the alternate screen, which homes the cursor when
 /// the alternate screen was never entered. Inline mode must not do that, so both are done here.
-fn init(inline: bool) -> io::Result<DefaultTerminal> {
+fn init(inline: bool) -> io::Result<(Tty, FrameBuffer)> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore(inline);
@@ -267,7 +300,10 @@ fn init(inline: bool) -> io::Result<DefaultTerminal> {
     }
     execute!(stdout(), SetCursorStyle::SteadyBar)?;
     let viewport = if inline { Viewport::Inline(ui::HEIGHT) } else { Viewport::Fullscreen };
-    Terminal::with_options(CrosstermBackend::new(stdout()), TerminalOptions { viewport })
+    let frames = FrameBuffer::default();
+    let terminal = Terminal::with_options(CrosstermBackend::new(frames.clone()), TerminalOptions { viewport })?;
+    frames.send()?;
+    Ok((terminal, frames))
 }
 
 fn restore(inline: bool) {

@@ -1,4 +1,5 @@
 pub mod app;
+pub mod art;
 pub mod code;
 pub mod keys;
 pub mod sample;

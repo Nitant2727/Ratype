@@ -27,6 +27,14 @@ impl Event {
     }
 }
 
+/// One position of the text typed so far: when its current character went down, on the
+/// caller's clock, and whether any key pressed at that position was wrong.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stroke {
+    pub at_ms: u64,
+    pub missed: bool,
+}
+
 /// One typing test: the target text, the current buffer and every keystroke that took effect.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -140,6 +148,24 @@ impl Session {
             accuracy,
             elapsed_ms,
         }
+    }
+
+    /// The buffer position by position. A miss stays on its position after it is corrected.
+    pub fn strokes(&self) -> Vec<Stroke> {
+        let mut missed = vec![false; self.target.len()];
+        let mut out = Vec::new();
+        for ev in &self.log {
+            match *ev {
+                Event::Typed { pos, ch, at_ms, .. } => {
+                    missed[pos] |= ch != self.target[pos];
+                    out.push(Stroke { at_ms, missed: missed[pos] });
+                }
+                Event::Backspace { .. } => {
+                    out.pop();
+                }
+            }
+        }
+        out
     }
 
     pub fn samples(&self) -> Vec<KeySample> {

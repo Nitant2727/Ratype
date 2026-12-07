@@ -1,4 +1,5 @@
 use crate::app::{App, Moved, Outcome};
+use crate::art;
 use crate::keys::{Chord, Key, KeysApp};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -16,17 +17,39 @@ const DIM: Color = Color::DarkGray;
 const WRONG: Color = Color::Red;
 const BETTER: Color = Color::Green;
 
+/// Rows the meadow needs under the text, and the figure over the results, before either is drawn.
+const MEADOW_ROWS: u16 = 4;
+const FIGURE_ROWS: u16 = 8;
+
 pub fn render(frame: &mut Frame, app: &App, now_ms: u64) {
-    let Some(rows) = rows(frame.area()) else { return };
+    let area = frame.area();
+    let session = app.session();
     match app.outcome() {
-        Some(outcome) => results(frame, app, outcome, &rows),
-        None => typing(frame, app, now_ms, &rows),
+        Some(outcome) => {
+            let (block, figure) = results_layout(area);
+            let Some(rows) = rows(block) else { return };
+            if let Some(figure) = figure {
+                art::seal(frame.buffer_mut(), figure, &session.strokes(), now_ms);
+            }
+            results(frame, app, outcome, &rows);
+        }
+        None => {
+            let block = block(area);
+            let Some(rows) = rows(block) else { return };
+            // Fullscreen only: inline is exactly the block.
+            let top = block.bottom() + 1;
+            if area.height > HEIGHT && area.bottom() >= top + MEADOW_ROWS {
+                let below = Rect::new(area.x, top, area.width, area.bottom() - top);
+                art::meadow(frame.buffer_mut(), below, session.target(), &session.strokes(), now_ms);
+            }
+            typing(frame, app, now_ms, &rows);
+        }
     }
 }
 
 /// The key-binding drill: what a binding does, the keys pressed so far, and the answer after a miss.
 pub fn render_keys(frame: &mut Frame, app: &KeysApp) {
-    let Some(rows) = rows(frame.area()) else { return };
+    let Some(rows) = rows(block(frame.area())) else { return };
     let emacs = app.set() == "emacs";
     let (learned, total) = app.learned();
     let bold = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
@@ -120,9 +143,24 @@ fn chord(chord: &Chord, emacs: bool) -> String {
     }
 }
 
-/// The five rows of the interface inside `area`, or None when it is too small.
+/// Where the results go. With room for the figure of the finished test, the block sits at the
+/// bottom of the screen and the figure fills the space over it; otherwise the block stays where
+/// the typing block was.
+fn results_layout(area: Rect) -> (Rect, Option<Rect>) {
+    let centred = block(area);
+    let height = HEIGHT + 2;
+    if area.height < height + 2 + FIGURE_ROWS {
+        return (centred, None);
+    }
+    let y = area.bottom() - height - 1;
+    (
+        Rect::new(centred.x, y, centred.width, height),
+        Some(Rect::new(area.x, area.y, area.width, y - area.y - 1)),
+    )
+}
+
+/// The five rows of the interface inside its block, or None when it is too small.
 fn rows(area: Rect) -> Option<Vec<Rect>> {
-    let area = block(area);
     if area.height < HEIGHT {
         return None;
     }
